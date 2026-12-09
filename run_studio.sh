@@ -11,4 +11,4 @@ export PIP_CACHE_DIR="$PROJECT_DIR/.cache/pip"
 export TOKENIZERS_PARALLELISM="false"
 export MLX_ENABLE_TF32="0"
 
-exec "$PROJECT_DIR/.venv/bin/streamlit" run "$PROJECT_DIR/app.py" "$@"
+exec "$PROJECT_DIR/.venv/bin/streamlit" run "$PROJECT_DIR/app.py" --server.fileWatcherType none "$@"
