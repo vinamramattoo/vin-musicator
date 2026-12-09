@@ -1,4 +1,4 @@
-"""Vin-Musicator — Local AI music, playlist, and album generator."""
+"""Vin-Musicator — Local AI music, playlist, and album studio."""
 from __future__ import annotations
 
 import os
@@ -25,6 +25,7 @@ from studio.library import (
     list_playlists,
     list_songs,
     load_draft_state,
+    remove_song_from_album,
     remove_song_from_playlist,
     save_draft_state,
     toggle_favorite,
@@ -32,6 +33,32 @@ from studio.library import (
 from studio.setup import PROFILES, apply_profile, detect_recommended_profile, get_active_profile
 
 st.set_page_config(page_title="Vin-Musicator", layout="wide")
+
+st.markdown(
+    """
+<style>
+    .block-container { padding-top: 2rem; max-width: 1180px; }
+    .vm-card {
+        background: rgba(255, 255, 255, 0.03);
+        border: 1px solid rgba(255, 255, 255, 0.09);
+        border-radius: 12px;
+        padding: 1rem 1.15rem;
+        margin-bottom: 0.85rem;
+    }
+    .vm-meta { color: #94a3b8; font-size: 0.84rem; margin-bottom: 0.45rem; }
+    .vm-pill {
+        display: inline-block;
+        padding: 0.12rem 0.5rem;
+        border-radius: 6px;
+        font-size: 0.75rem;
+        background: rgba(255, 255, 255, 0.07);
+        color: #cbd5e1;
+        margin-right: 0.35rem;
+    }
+</style>
+""",
+    unsafe_allow_html=True,
+)
 
 
 @st.cache_resource
@@ -147,6 +174,32 @@ def _render_downloads(song: dict, key_prefix: str) -> None:
             st.rerun()
 
 
+def _render_collection_picker(song: dict, key_prefix: str, albums: list[dict], playlists: list[dict]) -> None:
+    """Allow adding any song directly to an Album or Playlist."""
+    c_alb, c_pl = st.columns(2)
+    with c_alb:
+        if albums:
+            alb_map = {a["title"]: a["id"] for a in albums}
+            a1, a2 = st.columns([2.5, 1])
+            sel_alb = a1.selectbox("Album", list(alb_map.keys()), key=f"{key_prefix}_alb_sel", label_visibility="collapsed")
+            if a2.button("+ Album", key=f"{key_prefix}_alb_add", use_container_width=True):
+                append_song_to_album(alb_map[sel_alb], song["id"])
+                st.toast(f"Added to album '{sel_alb}'")
+        else:
+            st.caption("No albums yet — create one in Albums & Playlists.")
+
+    with c_pl:
+        if playlists:
+            pl_map = {p["name"]: p["id"] for p in playlists}
+            p1, p2 = st.columns([2.5, 1])
+            sel_pl = p1.selectbox("Playlist", list(pl_map.keys()), key=f"{key_prefix}_pl_sel", label_visibility="collapsed")
+            if p2.button("+ Playlist", key=f"{key_prefix}_pl_add", use_container_width=True):
+                add_song_to_playlist(pl_map[sel_pl], song["id"])
+                st.toast(f"Added to playlist '{sel_pl}'")
+        else:
+            st.caption("No playlists yet — create one in Albums & Playlists.")
+
+
 _init_state()
 engine = get_engine()
 songs = list_songs()
@@ -159,7 +212,7 @@ is_mlx = sys_info.get("backend") == "mlx"
 # ── Sidebar ───────────────────────────────────────────────────────────────────
 with st.sidebar:
     st.title("Vin-Musicator")
-    nav_options = ["Create", "Albums & Playlists", "Library", "Setup & System"]
+    nav_options = ["Create", "Library", "Albums & Playlists", "Setup & System"]
     st.session_state["nav"] = st.radio(
         "Navigation",
         nav_options,
@@ -176,6 +229,7 @@ with st.sidebar:
         if playing and Path(playing["audio_path"]).is_file():
             st.divider()
             st.markdown(f"**Now Playing:** {playing['title']}")
+            st.caption(_fmt_duration(playing.get("duration_seconds", 0)))
             st.audio(playing["audio_path"])
 
 
@@ -188,7 +242,7 @@ if st.session_state["nav"] == "Create":
         title = st.text_input("Title", key="create_title")
         instrumental = st.checkbox("Instrumental", key="create_instrumental")
         style = st.text_area("Style", key="create_style", height=85)
-        lyrics = "" if instrumental else st.text_area("Lyrics", key="create_lyrics", height=200)
+        lyrics = "" if instrumental else st.text_area("Lyrics", key="create_lyrics", height=210)
 
         with st.expander("Options", expanded=False):
             c1, c2, c3 = st.columns(3)
@@ -312,8 +366,16 @@ if st.session_state["nav"] == "Create":
 
         if st.session_state["last_generated"]:
             song = st.session_state["last_generated"]
+            st.markdown('<div class="vm-card">', unsafe_allow_html=True)
             st.subheader(song["title"])
-            st.caption(f"{_fmt_duration(song['duration_seconds'])} · CoT {song['cot']} · Seed {song['seed']}")
+            st.markdown(
+                f'<div class="vm-meta">'
+                f'<span class="vm-pill">{_fmt_duration(song["duration_seconds"])}</span>'
+                f'<span class="vm-pill">CoT {song["cot"]}</span>'
+                f'<span class="vm-pill">Seed {song["seed"]}</span>'
+                f"</div>",
+                unsafe_allow_html=True,
+            )
             if Path(song["audio_path"]).is_file():
                 st.audio(song["audio_path"])
                 _render_downloads(song, f"recent_{song['id']}")
@@ -321,182 +383,9 @@ if st.session_state["nav"] == "Create":
             if abc_txt:
                 with st.expander("ABC Score"):
                     st.code(abc_txt, language="text")
-            if playlists:
-                pl_map = {p["name"]: p["id"] for p in playlists}
-                sel_pl = st.selectbox("Playlist", list(pl_map.keys()), key="recent_pl_sel")
-                if st.button("Add to Playlist", key="recent_pl_add"):
-                    add_song_to_playlist(pl_map[sel_pl], song["id"])
-                    st.toast(f"Added to {sel_pl}")
-
-
-# ── Albums & Playlists ────────────────────────────────────────────────────────
-elif st.session_state["nav"] == "Albums & Playlists":
-    st.header("Albums & Playlists")
-    tab_album, tab_playlist, tab_manage = st.tabs(["Album", "Playlist", "Manage"])
-
-    with tab_album:
-        c1, c2 = st.columns(2)
-        alb_title = c1.text_input("Album Title", value="Untitled Album")
-        alb_artist = c2.text_input("Artist", value="Vin-Musicator")
-        alb_genre = st.text_input("Base Style", value="English, indie pop, warm vocals, guitars and drums")
-
-        c3, c4 = st.columns(2)
-        track_count = c3.number_input("Tracks", min_value=2, max_value=10, value=3, step=1)
-        alb_ode = c4.selectbox("ODE Steps", [32, 16, 8], key="alb_ode")
-
-        track_specs = []
-        for idx in range(int(track_count)):
-            with st.expander(f"Track {idx + 1}", expanded=(idx == 0)):
-                tc1, tc2 = st.columns([3, 1])
-                t_title = tc1.text_input("Title", value=f"Track {idx + 1}", key=f"alb_t_title_{idx}")
-                t_inst = tc2.checkbox("Instrumental", value=False, key=f"alb_t_inst_{idx}")
-                t_style = st.text_input("Style Addition", value="", key=f"alb_t_style_{idx}")
-                t_lyrics = "" if t_inst else st.text_area("Lyrics", value="", height=90, key=f"alb_t_lyr_{idx}")
-                combined_style = f"{alb_genre}, {t_style}".strip(", ")
-                track_specs.append({"title": t_title, "style": combined_style, "lyrics": t_lyrics})
-
-        if st.button("Generate Album", type="primary", use_container_width=True):
-            if not models_ok:
-                st.error("Models not ready. Open Setup & System.")
-            else:
-                album = create_album(title=alb_title, artist=alb_artist, genre=alb_genre)
-                overall_prog = st.progress(0.0, text="0%")
-                track_prog = st.progress(0.0, text="0%")
-                status_box = st.empty()
-                for idx, spec in enumerate(track_specs):
-                    overall_prog.progress(idx / len(track_specs), text=f"Track {idx + 1}/{len(track_specs)}: {spec['title']}")
-
-                    def _t_upd(msg: str, val: float) -> None:
-                        p = min(max(val, 0.0), 1.0)
-                        track_prog.progress(p, text=f"{int(p * 100)}%")
-                        status_box.markdown(f"**Background:** {msg}")
-
-                    res = engine.generate_song(
-                        title=f"{alb_title}-{idx + 1:02d}-{spec['title']}",
-                        style=spec["style"],
-                        lyrics=spec["lyrics"],
-                        cot="full",
-                        seed=random.randint(1, 9999999),
-                        ode_steps=alb_ode,
-                        on_stage=_t_upd,
-                    )
-                    song = add_song(
-                        title=spec["title"],
-                        style=spec["style"],
-                        lyrics=spec["lyrics"],
-                        cot="full",
-                        seed=res["seed"],
-                        audio_path=res["audio_path"],
-                        output_dir=res["output_dir"],
-                        duration_seconds=res["duration_seconds"],
-                        album_id=album["id"],
-                        track_number=idx + 1,
-                    )
-                    append_song_to_album(album["id"], song["id"])
-                overall_prog.progress(1.0, text="100%")
-                status_box.markdown("**Background:** Album complete.")
-                st.success(f"Album '{alb_title}' saved.")
-
-    with tab_playlist:
-        pl_name = st.text_input("Playlist Name", value="New Mix")
-        c1, c2 = st.columns(2)
-        pl_count = c1.number_input("Tracks", min_value=2, max_value=10, value=3, step=1, key="pl_cnt")
-        pl_ode = c2.selectbox("ODE Steps", [32, 16, 8], key="pl_ode")
-
-        pl_specs = []
-        for idx in range(int(pl_count)):
-            with st.expander(f"Track {idx + 1}", expanded=(idx == 0)):
-                pt = st.text_input("Title", value=f"Mix Track {idx + 1}", key=f"pl_t_{idx}")
-                ps = st.text_input("Style", value="Instrumental, lo-fi chill, 80 BPM", key=f"pl_s_{idx}")
-                ply = st.text_area("Lyrics (optional)", value="", height=80, key=f"pl_l_{idx}")
-                pl_specs.append({"title": pt, "style": ps, "lyrics": ply})
-
-        if st.button("Generate Playlist", type="primary", use_container_width=True):
-            if not models_ok:
-                st.error("Models not ready. Open Setup & System.")
-            else:
-                pl = create_playlist(pl_name)
-                overall_prog = st.progress(0.0, text="0%")
-                track_prog = st.progress(0.0, text="0%")
-                status_box = st.empty()
-                for idx, spec in enumerate(pl_specs):
-                    overall_prog.progress(idx / len(pl_specs), text=f"Track {idx + 1}/{len(pl_specs)}: {spec['title']}")
-
-                    def _pl_upd(msg: str, val: float) -> None:
-                        p = min(max(val, 0.0), 1.0)
-                        track_prog.progress(p, text=f"{int(p * 100)}%")
-                        status_box.markdown(f"**Background:** {msg}")
-
-                    res = engine.generate_song(
-                        title=spec["title"],
-                        style=spec["style"],
-                        lyrics=spec["lyrics"],
-                        cot="full",
-                        seed=random.randint(1, 9999999),
-                        ode_steps=pl_ode,
-                        on_stage=_pl_upd,
-                    )
-                    song = add_song(
-                        title=spec["title"],
-                        style=spec["style"],
-                        lyrics=spec["lyrics"],
-                        cot="full",
-                        seed=res["seed"],
-                        audio_path=res["audio_path"],
-                        output_dir=res["output_dir"],
-                        duration_seconds=res["duration_seconds"],
-                    )
-                    add_song_to_playlist(pl["id"], song["id"])
-                overall_prog.progress(1.0, text="100%")
-                status_box.markdown("**Background:** Playlist complete.")
-                st.success(f"Playlist '{pl_name}' saved.")
-
-    with tab_manage:
-        col_a, col_p = st.columns(2, gap="large")
-        with col_a:
-            st.subheader("Albums")
-            if not albums:
-                st.caption("No albums yet.")
-            for alb in albums:
-                with st.expander(f"{alb['title']} — {alb.get('artist', '')} ({len(alb.get('song_ids', []))})", expanded=True):
-                    for sid in alb.get("song_ids", []):
-                        s = get_song(sid)
-                        if s:
-                            r1, r2 = st.columns([4, 1])
-                            r1.write(f"{s.get('track_number', '•')}. {s['title']} ({_fmt_duration(s['duration_seconds'])})")
-                            if r2.button("Play", key=f"alb_play_{alb['id']}_{sid}"):
-                                st.session_state["now_playing_id"] = sid
-                                st.rerun()
-                    if st.button("Delete Album", key=f"del_alb_{alb['id']}"):
-                        delete_album(alb["id"])
-                        st.rerun()
-
-        with col_p:
-            st.subheader("Playlists")
-            with st.form("new_pl_form"):
-                np_name = st.text_input("New Playlist Name")
-                if st.form_submit_button("Create") and np_name.strip():
-                    create_playlist(np_name)
-                    st.rerun()
-
-            if not playlists:
-                st.caption("No playlists yet.")
-            for pl in playlists:
-                with st.expander(f"{pl['name']} ({len(pl.get('song_ids', []))})", expanded=True):
-                    for sid in pl.get("song_ids", []):
-                        s = get_song(sid)
-                        if s:
-                            r1, r2, r3 = st.columns([3, 1, 1])
-                            r1.write(f"{s['title']} ({_fmt_duration(s['duration_seconds'])})")
-                            if r2.button("Play", key=f"pl_play_{pl['id']}_{sid}"):
-                                st.session_state["now_playing_id"] = sid
-                                st.rerun()
-                            if r3.button("Remove", key=f"pl_rm_{pl['id']}_{sid}"):
-                                remove_song_from_playlist(pl["id"], sid)
-                                st.rerun()
-                    if st.button("Delete Playlist", key=f"del_pl_{pl['id']}"):
-                        delete_playlist(pl["id"])
-                        st.rerun()
+            st.divider()
+            _render_collection_picker(song, f"recent_{song['id']}", albums, playlists)
+            st.markdown("</div>", unsafe_allow_html=True)
 
 
 # ── Library ───────────────────────────────────────────────────────────────────
@@ -519,12 +408,20 @@ elif st.session_state["nav"] == "Library":
     ]
 
     if not filtered:
-        st.caption("No tracks found.")
+        st.caption("No tracks yet. Generate one in Create.")
 
     for song in filtered:
-        st.divider()
-        top1, top2, top3, top4, top5 = st.columns([3.5, 1, 1, 1, 1])
-        top1.markdown(f"**{song['title']}** · {_fmt_duration(song.get('duration_seconds', 0))} · `{song.get('cot', 'full')}`")
+        st.markdown('<div class="vm-card">', unsafe_allow_html=True)
+        top1, top2, top3, top4, top5 = st.columns([3.5, 0.9, 0.9, 0.9, 0.9])
+        top1.markdown(f"**{song['title']}**")
+        top1.markdown(
+            f'<div class="vm-meta">'
+            f'<span class="vm-pill">{_fmt_duration(song.get("duration_seconds", 0))}</span>'
+            f'<span class="vm-pill">{song.get("cot", "full")}</span>'
+            f"{song.get('style', '')}"
+            f"</div>",
+            unsafe_allow_html=True,
+        )
         if top2.button("Play", key=f"lib_play_{song['id']}", use_container_width=True):
             st.session_state["now_playing_id"] = song["id"]
             st.rerun()
@@ -544,7 +441,6 @@ elif st.session_state["nav"] == "Library":
             delete_song(song["id"])
             st.rerun()
 
-        st.caption(song.get("style", ""))
         if Path(song["audio_path"]).is_file():
             st.audio(song["audio_path"])
             _render_downloads(song, f"lib_{song['id']}")
@@ -558,13 +454,115 @@ elif st.session_state["nav"] == "Library":
             with det2.expander("ABC Score"):
                 st.code(abc_txt, language="text")
 
-        if playlists:
-            pl_map = {p["name"]: p["id"] for p in playlists}
-            ac1, ac2 = st.columns([3, 1])
-            p_sel = ac1.selectbox("Playlist", list(pl_map.keys()), key=f"lib_pl_sel_{song['id']}", label_visibility="collapsed")
-            if ac2.button("Add to Playlist", key=f"lib_pl_btn_{song['id']}", use_container_width=True):
-                add_song_to_playlist(pl_map[p_sel], song["id"])
-                st.toast(f"Added to {p_sel}")
+        _render_collection_picker(song, f"lib_{song['id']}", albums, playlists)
+        st.markdown("</div>", unsafe_allow_html=True)
+
+
+# ── Albums & Playlists ────────────────────────────────────────────────────────
+elif st.session_state["nav"] == "Albums & Playlists":
+    st.header("Albums & Playlists")
+    tab_albums, tab_playlists = st.tabs(["Albums", "Playlists"])
+    song_by_id = {s["id"]: s for s in songs}
+    song_labels = {s["id"]: f"{s['title']} ({_fmt_duration(s.get('duration_seconds', 0))})" for s in songs}
+
+    with tab_albums:
+        with st.form("new_album_form"):
+            c1, c2, c3 = st.columns([2, 1.5, 2])
+            na_title = c1.text_input("New Album Title", placeholder="e.g. Night Sessions")
+            na_artist = c2.text_input("Artist", value="Vin-Musicator")
+            na_genre = c3.text_input("Genre / Notes", placeholder="Optional")
+            if st.form_submit_button("Create Album") and na_title.strip():
+                create_album(title=na_title, artist=na_artist, genre=na_genre)
+                st.rerun()
+
+        if not albums:
+            st.caption("No albums yet. Create one above, then add songs from your Library.")
+
+        for alb in albums:
+            existing_ids = set(alb.get("song_ids", []))
+            with st.expander(f"{alb['title']} — {alb.get('artist', '')} ({len(existing_ids)} tracks)", expanded=True):
+                if alb.get("genre"):
+                    st.caption(alb["genre"])
+                for idx, sid in enumerate(alb.get("song_ids", []), start=1):
+                    s = song_by_id.get(sid)
+                    if s:
+                        r1, r2, r3 = st.columns([4, 1, 1])
+                        r1.write(f"{idx}. {s['title']} ({_fmt_duration(s['duration_seconds'])})")
+                        if r2.button("Play", key=f"alb_play_{alb['id']}_{sid}", use_container_width=True):
+                            st.session_state["now_playing_id"] = sid
+                            st.rerun()
+                        if r3.button("Remove", key=f"alb_rm_{alb['id']}_{sid}", use_container_width=True):
+                            remove_song_from_album(alb["id"], sid)
+                            st.rerun()
+
+                available = [sid for sid in song_labels if sid not in existing_ids]
+                if available:
+                    ac1, ac2 = st.columns([3.5, 1])
+                    picked = ac1.multiselect(
+                        "Add songs from Library",
+                        options=available,
+                        format_func=lambda sid: song_labels[sid],
+                        key=f"alb_pick_{alb['id']}",
+                        label_visibility="collapsed",
+                        placeholder="Select songs from Library to add...",
+                    )
+                    if ac2.button("Add Selected", key=f"alb_add_btn_{alb['id']}", use_container_width=True) and picked:
+                        for sid in picked:
+                            append_song_to_album(alb["id"], sid)
+                        st.rerun()
+
+                if st.button("Delete Album", key=f"del_alb_{alb['id']}"):
+                    delete_album(alb["id"])
+                    st.rerun()
+
+    with tab_playlists:
+        with st.form("new_pl_form"):
+            c1, c2 = st.columns([2, 3])
+            np_name = c1.text_input("New Playlist Name", placeholder="e.g. Late Night Mix")
+            np_desc = c2.text_input("Description", placeholder="Optional")
+            if st.form_submit_button("Create Playlist") and np_name.strip():
+                create_playlist(np_name, np_desc)
+                st.rerun()
+
+        if not playlists:
+            st.caption("No playlists yet. Create one above, then add songs from your Library.")
+
+        for pl in playlists:
+            existing_ids = set(pl.get("song_ids", []))
+            with st.expander(f"{pl['name']} ({len(existing_ids)} tracks)", expanded=True):
+                if pl.get("description"):
+                    st.caption(pl["description"])
+                for idx, sid in enumerate(pl.get("song_ids", []), start=1):
+                    s = song_by_id.get(sid)
+                    if s:
+                        r1, r2, r3 = st.columns([4, 1, 1])
+                        r1.write(f"{idx}. {s['title']} ({_fmt_duration(s['duration_seconds'])})")
+                        if r2.button("Play", key=f"pl_play_{pl['id']}_{sid}", use_container_width=True):
+                            st.session_state["now_playing_id"] = sid
+                            st.rerun()
+                        if r3.button("Remove", key=f"pl_rm_{pl['id']}_{sid}", use_container_width=True):
+                            remove_song_from_playlist(pl["id"], sid)
+                            st.rerun()
+
+                available = [sid for sid in song_labels if sid not in existing_ids]
+                if available:
+                    pc1, pc2 = st.columns([3.5, 1])
+                    picked = pc1.multiselect(
+                        "Add songs from Library",
+                        options=available,
+                        format_func=lambda sid: song_labels[sid],
+                        key=f"pl_pick_{pl['id']}",
+                        label_visibility="collapsed",
+                        placeholder="Select songs from Library to add...",
+                    )
+                    if pc2.button("Add Selected", key=f"pl_add_btn_{pl['id']}", use_container_width=True) and picked:
+                        for sid in picked:
+                            add_song_to_playlist(pl["id"], sid)
+                        st.rerun()
+
+                if st.button("Delete Playlist", key=f"del_pl_{pl['id']}"):
+                    delete_playlist(pl["id"])
+                    st.rerun()
 
 
 # ── Setup & System ────────────────────────────────────────────────────────────

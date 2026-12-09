@@ -219,6 +219,15 @@ def append_song_to_album(album_id: str, song_id: str) -> None:
     _save_json(ALBUMS_FILE, albums)
 
 
+def remove_song_from_album(album_id: str, song_id: str) -> None:
+    albums = _load_json(ALBUMS_FILE, [])
+    for alb in albums:
+        if alb.get("id") == album_id:
+            alb["song_ids"] = [sid for sid in alb.get("song_ids", []) if sid != song_id]
+            break
+    _save_json(ALBUMS_FILE, albums)
+
+
 def delete_album(album_id: str) -> None:
     albums = [a for a in _load_json(ALBUMS_FILE, []) if a.get("id") != album_id]
     _save_json(ALBUMS_FILE, albums)
