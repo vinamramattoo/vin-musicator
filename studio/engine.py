@@ -277,6 +277,7 @@ class StudioEngine:
         on_stage: Callable[[str, float], None] | None = None,
     ) -> dict[str, Any]:
         ensure_dirs()
+        backend = active_backend()
         t0 = time.perf_counter()
         if on_stage:
             msg = "Loading model into memory..." if self._pipe is None else "Preparing pipeline..."
@@ -310,6 +311,15 @@ class StudioEngine:
                 token_state["phase_t0"] = now
             token_state[phase] = token_state.get(phase, 0) + 1
             count = token_state[phase]
+
+            if phase == "semantic" and _tok == 151852 and backend == "mlx":
+                if on_stage:
+                    elapsed = int(now - t0)
+                    on_stage(
+                        f"[Stage 3/4] Synthesizing acoustics & decoding 48 kHz audio ({elapsed}s)...",
+                        0.72,
+                    )
+                return
 
             if on_stage and (count == 1 or count % 15 == 0):
                 dt = max(now - (token_state["phase_t0"] or now), 0.01)
@@ -347,11 +357,10 @@ class StudioEngine:
         if on_stage:
             on_stage("[Stage 1/4] Starting composition...", 0.05)
 
-        song = pipe(
-            on_token=_on_token,
-            on_progress=_on_progress,
-            **kwargs,
-        )
+        if backend == "mlx":
+            song = pipe(on_token=_on_token, **kwargs)
+        else:
+            song = pipe(on_token=_on_token, on_progress=_on_progress, **kwargs)
 
         folder_name = output_subdir or f"{slugify(title)}-{song.request_identity[:8]}"
         out_dir = OUTPUTS_DIR / folder_name
