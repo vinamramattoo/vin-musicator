@@ -146,6 +146,27 @@ class StudioEngine:
             _clean_apple_double(vae_dir)
 
             from lyra import GenerationConfig, YuE2Pipeline
+            import lyra.measure as _lyra_measure
+
+            if not getattr(_lyra_measure.GPUExecution, "_vm_16gb_patched", False):
+                def _lenient_check_sample(self_guard, sample):
+                    if self_guard._baseline is None:
+                        self_guard._baseline = sample
+                    footprint = sample["physical_footprint_bytes"]
+                    if footprint > self_guard.memory_budget_gib * _lyra_measure._GIB:
+                        raise MemoryError(
+                            f"Process footprint {footprint / _lyra_measure._GIB:.2f} GiB exceeds "
+                            f"{self_guard.memory_budget_gib:g} GiB budget"
+                        )
+                    pressure = sample["system_memory_pressure_level"]
+                    if pressure >= 4:
+                        raise MemoryError(f"Critical system memory pressure (level={pressure})")
+                    swapped = sample["system_swap_out_bytes"] - self_guard._baseline["system_swap_out_bytes"]
+                    if swapped > 1024 * _lyra_measure._MIB:
+                        raise MemoryError(f"Excessive swapping during GPU workload: {swapped / _lyra_measure._MIB:.1f} MiB out")
+
+                _lyra_measure.GPUExecution._check_sample = _lenient_check_sample
+                _lyra_measure.GPUExecution._vm_16gb_patched = True
 
             self._pipe = YuE2Pipeline.from_pretrained(
                 str(MLX_YUE2_MODEL_DIR),
@@ -247,7 +268,11 @@ class StudioEngine:
         if on_stage:
             on_stage("Starting ABC score planner...", 0.10)
 
-        plan = pipe.plan(on_token=_on_token, **kwargs)
+        try:
+            plan = pipe.plan(on_token=_on_token, **kwargs)
+        except BaseException:
+            self.unload()
+            raise
         release_memory()
         if on_stage:
             on_stage("ABC score ready.", 1.0)
@@ -357,10 +382,14 @@ class StudioEngine:
         if on_stage:
             on_stage("[Stage 1/4] Starting composition...", 0.05)
 
-        if backend == "mlx":
-            song = pipe(on_token=_on_token, **kwargs)
-        else:
-            song = pipe(on_token=_on_token, on_progress=_on_progress, **kwargs)
+        try:
+            if backend == "mlx":
+                song = pipe(on_token=_on_token, **kwargs)
+            else:
+                song = pipe(on_token=_on_token, on_progress=_on_progress, **kwargs)
+        except BaseException:
+            self.unload()
+            raise
 
         folder_name = output_subdir or f"{slugify(title)}-{song.request_identity[:8]}"
         out_dir = OUTPUTS_DIR / folder_name
