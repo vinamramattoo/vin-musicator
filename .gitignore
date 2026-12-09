@@ -1,0 +1,19 @@
+# Python & virtual environment
+.venv/
+.python/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Local caches & model weights
+.cache/
+models/
+
+# Cloned upstream repo & generated outputs
+YuE/
+outputs/
+library/
+
+# macOS / exFAT metadata
+.DS_Store
+._*
