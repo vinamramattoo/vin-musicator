@@ -1,47 +1,28 @@
-"""YuE2 inference engine wrapper for Streamlit Studio."""
+"""Unified YuE2 inference engine supporting Apple Silicon MLX and PyTorch backends."""
 from __future__ import annotations
 
 import gc
+import importlib.util
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Any, Callable
 
-import torch
-
 from .config import (
     HF_CACHE_DIR,
+    MLX_YUE2_MODEL_DIR,
     OUTPUTS_DIR,
     YUE2_MODEL_DIR,
     YUE2_VAE_DIR,
     ensure_dirs,
 )
 from .library import slugify
+from .setup import PROFILES, get_active_profile
 
 
-def models_present() -> dict[str, bool]:
-    """Check whether local YuE2-3B and YuE2-Vae weights exist."""
-    return {
-        "yue2_3b": (YUE2_MODEL_DIR / "config.json").is_file()
-        and (YUE2_MODEL_DIR / "qwen.tiktoken").is_file(),
-        "yue2_vae": (YUE2_VAE_DIR / "config.json").is_file(),
-    }
-
-
-def get_system_info() -> dict[str, Any]:
-    """Return hardware and model readiness info."""
-    mps = bool(torch.backends.mps.is_available())
-    cuda = bool(torch.cuda.is_available())
-    return {
-        "torch_version": torch.__version__,
-        "mps_available": mps,
-        "cuda_available": cuda,
-        "default_device": "cuda" if cuda else ("mps" if mps else "cpu"),
-        "models": models_present(),
-        "model_dir": str(YUE2_MODEL_DIR),
-        "vae_dir": str(YUE2_VAE_DIR),
-        "hf_cache_dir": str(HF_CACHE_DIR),
-    }
+def _has_pkg(name: str) -> bool:
+    return importlib.util.find_spec(name) is not None
 
 
 def _clean_apple_double(directory: Path) -> None:
@@ -55,44 +36,137 @@ def _clean_apple_double(directory: Path) -> None:
             pass
 
 
+def models_present() -> dict[str, bool]:
+    """Check whether local MLX or PyTorch model weights exist."""
+    mlx_vae = MLX_YUE2_MODEL_DIR.parent / "mlx-Yue2-Vae" / "config.json"
+    return {
+        "mlx_yue2": (MLX_YUE2_MODEL_DIR / "conversion.json").is_file()
+        and (mlx_vae.is_file() or (YUE2_VAE_DIR / "config.json").is_file()),
+        "yue2_3b": (YUE2_MODEL_DIR / "config.json").is_file()
+        and (YUE2_MODEL_DIR / "qwen.tiktoken").is_file(),
+        "yue2_vae": (YUE2_VAE_DIR / "config.json").is_file(),
+    }
+
+
+def active_backend() -> str:
+    profile = get_active_profile()
+    preferred = PROFILES[profile]["backend"]
+    if preferred == "mlx" and _has_pkg("lyra") and _has_pkg("mlx"):
+        return "mlx"
+    if _has_pkg("torch") and _has_pkg("yue2"):
+        return "torch"
+    return preferred
+
+
+def get_system_info() -> dict[str, Any]:
+    """Return hardware, backend, and model readiness info."""
+    profile = get_active_profile()
+    backend = active_backend()
+    info: dict[str, Any] = {
+        "profile": profile,
+        "profile_label": PROFILES[profile]["label"],
+        "backend": backend,
+        "models": models_present(),
+        "hf_cache_dir": str(HF_CACHE_DIR),
+    }
+    if backend == "mlx" and _has_pkg("mlx"):
+        import mlx.core as mx
+
+        info["mlx_version"] = getattr(mx, "__version__", "installed")
+        info["device"] = "mlx-gpu"
+        info["model_dir"] = str(MLX_YUE2_MODEL_DIR)
+        info["ready"] = info["models"]["mlx_yue2"]
+    elif _has_pkg("torch"):
+        import torch
+
+        mps = bool(torch.backends.mps.is_available())
+        cuda = bool(torch.cuda.is_available())
+        info["torch_version"] = torch.__version__
+        info["device"] = "cuda" if cuda else ("mps" if mps else "cpu")
+        info["model_dir"] = str(YUE2_MODEL_DIR)
+        info["ready"] = info["models"]["yue2_3b"] and info["models"]["yue2_vae"]
+    else:
+        info["device"] = "unconfigured"
+        info["ready"] = False
+    return info
+
+
 def release_memory() -> None:
     """Trigger garbage collection and clear accelerator cache."""
     gc.collect()
-    if torch.backends.mps.is_available():
-        torch.mps.empty_cache()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    if _has_pkg("mlx"):
+        try:
+            import mlx.core as mx
+
+            mx.clear_cache()
+        except Exception:
+            pass
+    if _has_pkg("torch"):
+        import torch
+
+        if torch.backends.mps.is_available():
+            torch.mps.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
 
 class StudioEngine:
-    """Manages a single cached YuE2Pipeline instance."""
+    """Manages a single cached YuE2Pipeline (MLX or PyTorch)."""
 
     def __init__(self) -> None:
         self._pipe = None
-        self._pipe_key: tuple[str, bool, float] | None = None
+        self._pipe_key: tuple[Any, ...] | None = None
 
     def get_pipeline(
         self,
         *,
         device: str = "auto",
-        low_vram: bool = True,
+        low_vram: bool = False,
         memory_budget_gib: float = 12.0,
+        precision: str = "8bit",
+        ode_steps: int = 32,
     ):
-        from yue2 import YuE2Pipeline
-
-        key = (device, low_vram, float(memory_budget_gib))
+        backend = active_backend()
+        key = (backend, device, low_vram, float(memory_budget_gib), precision, int(ode_steps))
         if self._pipe is not None and self._pipe_key == key:
             return self._pipe
 
         self.unload()
         status = models_present()
+
+        if backend == "mlx":
+            if not status["mlx_yue2"]:
+                raise FileNotFoundError(
+                    "MLX weights not found in models/mlx-Yue2-3B. Run Setup in System page."
+                )
+            _clean_apple_double(MLX_YUE2_MODEL_DIR)
+            vae_dir = MLX_YUE2_MODEL_DIR.parent / "mlx-Yue2-Vae"
+            if not (vae_dir / "config.json").is_file():
+                vae_dir = YUE2_VAE_DIR
+            _clean_apple_double(vae_dir)
+
+            from lyra import GenerationConfig, YuE2Pipeline
+
+            self._pipe = YuE2Pipeline.from_pretrained(
+                str(MLX_YUE2_MODEL_DIR),
+                vae=str(vae_dir),
+                local_files_only=True,
+                precision=precision,
+                generation_config=GenerationConfig(ode_steps=int(ode_steps)),
+                memory_budget_gib=memory_budget_gib,
+                progress=False,
+            )
+            self._pipe_key = key
+            return self._pipe
+
         if not (status["yue2_3b"] and status["yue2_vae"]):
             raise FileNotFoundError(
-                "Local YuE2 models not found in models/YuE2-3B and models/YuE2-Vae."
+                "PyTorch models not found in models/YuE2-3B and models/YuE2-Vae."
             )
-
         _clean_apple_double(YUE2_MODEL_DIR)
         _clean_apple_double(YUE2_VAE_DIR)
+
+        from yue2 import GenerationConfig, YuE2Pipeline
 
         self._pipe = YuE2Pipeline.from_pretrained(
             str(YUE2_MODEL_DIR),
@@ -102,6 +176,7 @@ class StudioEngine:
             device=device,
             low_vram=low_vram,
             memory_budget_gib=memory_budget_gib,
+            generation_config=GenerationConfig(ode_steps=int(ode_steps)),
             progress=False,
         )
         self._pipe_key = key
@@ -127,21 +202,23 @@ class StudioEngine:
         seed: int | None = None,
         cfg_scale: float | None = None,
         device: str = "auto",
-        low_vram: bool = True,
+        low_vram: bool = False,
+        precision: str = "8bit",
+        ode_steps: int = 32,
         memory_budget_gib: float = 12.0,
         on_stage: Callable[[str, float], None] | None = None,
     ) -> dict[str, Any]:
-        import time
-
         t0 = time.perf_counter()
         if on_stage:
-            if self._pipe is None:
-                on_stage("Loading YuE2-3B & YuE2-Vae into memory (first run takes ~15-30s)...", 0.05)
-            else:
-                on_stage("Preparing YuE2 planner...", 0.08)
+            msg = "Loading model into memory..." if self._pipe is None else "Preparing planner..."
+            on_stage(msg, 0.05)
 
         pipe = self.get_pipeline(
-            device=device, low_vram=low_vram, memory_budget_gib=memory_budget_gib
+            device=device,
+            low_vram=low_vram,
+            memory_budget_gib=memory_budget_gib,
+            precision=precision,
+            ode_steps=ode_steps,
         )
         kwargs: dict[str, Any] = {"style": style, "lyrics": lyrics, "cot": cot}
         if abc and abc.strip():
@@ -161,20 +238,19 @@ class StudioEngine:
                 dt = max(time.perf_counter() - state["gen_t0"], 0.01)
                 tps = state["count"] / dt
                 elapsed = int(time.perf_counter() - t0)
-                # Typical ABC score is ~350-600 tokens
                 approx = min(0.95, 0.12 + 0.83 * (state["count"] / 600.0))
                 on_stage(
-                    f"Planning ABC melody & chords: {state['count']} tokens ({tps:.1f} tok/s · {elapsed}s elapsed)",
+                    f"Planning ABC score: {state['count']} tokens ({tps:.1f} tok/s · {elapsed}s)",
                     approx,
                 )
 
         if on_stage:
-            on_stage("Loading model weights onto Apple MPS & starting ABC score planner...", 0.10)
+            on_stage("Starting ABC score planner...", 0.10)
 
         plan = pipe.plan(on_token=_on_token, **kwargs)
         release_memory()
         if on_stage:
-            on_stage("ABC score plan ready!", 1.0)
+            on_stage("ABC score ready.", 1.0)
         return {
             "abc": plan.abc or "",
             "truncated": plan.truncated,
@@ -193,23 +269,25 @@ class StudioEngine:
         cfg_scale: float | None = None,
         max_new_tokens: int | None = None,
         device: str = "auto",
-        low_vram: bool = True,
+        low_vram: bool = False,
+        precision: str = "8bit",
+        ode_steps: int = 32,
         memory_budget_gib: float = 12.0,
         output_subdir: str | None = None,
         on_stage: Callable[[str, float], None] | None = None,
     ) -> dict[str, Any]:
-        import time
-
         ensure_dirs()
         t0 = time.perf_counter()
         if on_stage:
-            if self._pipe is None:
-                on_stage("Loading YuE2-3B & YuE2-Vae into memory (first run takes ~15-30s)...", 0.02)
-            else:
-                on_stage("Preparing YuE2 pipeline...", 0.04)
+            msg = "Loading model into memory..." if self._pipe is None else "Preparing pipeline..."
+            on_stage(msg, 0.02)
 
         pipe = self.get_pipeline(
-            device=device, low_vram=low_vram, memory_budget_gib=memory_budget_gib
+            device=device,
+            low_vram=low_vram,
+            memory_budget_gib=memory_budget_gib,
+            precision=precision,
+            ode_steps=ode_steps,
         )
 
         kwargs: dict[str, Any] = {"style": style, "lyrics": lyrics, "cot": cot}
@@ -240,7 +318,7 @@ class StudioEngine:
                 if phase == "abc":
                     approx = min(0.20, 0.05 + 0.15 * (count / 600.0))
                     on_stage(
-                        f"[Stage 1/4] Composing ABC melody & chords: {count} tokens ({tps:.1f} tok/s · {elapsed}s)",
+                        f"[Stage 1/4] Planning ABC score: {count} tokens ({tps:.1f} tok/s · {elapsed}s)",
                         approx,
                     )
                 else:
@@ -257,17 +335,17 @@ class StudioEngine:
             ratio = (completed / total) if total else 0.0
             if stage == "nar":
                 on_stage(
-                    f"[Stage 3/4] Synthesizing acoustic latents: step {completed}/{total} ({elapsed}s)",
+                    f"[Stage 3/4] Synthesizing acoustics: step {completed}/{total} ({elapsed}s)",
                     0.65 + 0.23 * ratio,
                 )
             elif stage == "vae":
                 on_stage(
-                    f"[Stage 4/4] Decoding 48 kHz stereo audio: chunk {completed}/{total} ({elapsed}s)",
+                    f"[Stage 4/4] Decoding 48 kHz audio: chunk {completed}/{total} ({elapsed}s)",
                     0.88 + 0.10 * ratio,
                 )
 
         if on_stage:
-            on_stage("[Stage 1/4] Moving model to Apple MPS & starting composition...", 0.05)
+            on_stage("[Stage 1/4] Starting composition...", 0.05)
 
         song = pipe(
             on_token=_on_token,
@@ -283,7 +361,7 @@ class StudioEngine:
             counter += 1
 
         if on_stage:
-            on_stage("Saving 48 kHz FLAC audio, ABC score & metadata...", 0.99)
+            on_stage("Saving FLAC audio & score...", 0.99)
         result_meta = song.save_artifacts(out_dir)
         release_memory()
 

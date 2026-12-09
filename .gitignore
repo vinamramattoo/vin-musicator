@@ -9,8 +9,9 @@ __pycache__/
 .cache/
 models/
 
-# Cloned upstream repo & generated outputs
+# Cloned upstream repos & generated outputs
 YuE/
+mlx-Yue/
 outputs/
 library/
 

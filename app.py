@@ -1,15 +1,15 @@
-"""Vin-Musicator — Local AI music, playlist, and album generator powered by YuE2."""
+"""Vin-Musicator — Local AI music, playlist, and album generator."""
 from __future__ import annotations
 
 import os
 import random
 from pathlib import Path
 
-# Keep all caches inside the project folder before importing torch/transformers.
+# Keep all caches inside the project folder before importing MLX/PyTorch.
 import studio.config  # noqa: F401
 import streamlit as st
 
-from studio.config import HF_CACHE_DIR, OUTPUTS_DIR, PROJECT_DIR, YUE2_MODEL_DIR, YUE2_VAE_DIR
+from studio.config import HF_CACHE_DIR, OUTPUTS_DIR, PROJECT_DIR
 from studio.engine import StudioEngine, convert_audio_on_demand, get_system_info
 from studio.library import (
     add_song,
@@ -29,6 +29,7 @@ from studio.library import (
     save_draft_state,
     toggle_favorite,
 )
+from studio.setup import PROFILES, apply_profile, detect_recommended_profile, get_active_profile
 
 st.set_page_config(page_title="Vin-Musicator", layout="wide")
 
@@ -53,6 +54,8 @@ PERSISTED_KEYS = (
     "create_max_tokens",
     "create_low_vram",
     "create_device",
+    "create_precision",
+    "create_ode_steps",
 )
 
 
@@ -70,8 +73,10 @@ def _init_state() -> None:
         "create_seed": 831001,
         "create_cfg": 1.0,
         "create_max_tokens": 0,
-        "create_low_vram": True,
+        "create_low_vram": False,
         "create_device": "auto",
+        "create_precision": "8bit",
+        "create_ode_steps": 32,
         "last_generated": None,
     }
     if not st.session_state.get("_draft_loaded"):
@@ -148,12 +153,13 @@ songs = list_songs()
 albums = list_albums()
 playlists = list_playlists()
 sys_info = get_system_info()
-models_ok = sys_info["models"]["yue2_3b"] and sys_info["models"]["yue2_vae"]
+models_ok = bool(sys_info.get("ready"))
+is_mlx = sys_info.get("backend") == "mlx"
 
 # ── Sidebar ───────────────────────────────────────────────────────────────────
 with st.sidebar:
     st.title("Vin-Musicator")
-    nav_options = ["Create", "Albums & Playlists", "Library", "System"]
+    nav_options = ["Create", "Albums & Playlists", "Library", "Setup & System"]
     st.session_state["nav"] = st.radio(
         "Navigation",
         nav_options,
@@ -162,7 +168,7 @@ with st.sidebar:
     )
     st.caption(
         f"{len(songs)} songs · {len(albums)} albums · {len(playlists)} playlists · "
-        f"{sys_info['default_device'].upper()}"
+        f"{sys_info['device'].upper()}"
     )
 
     if st.session_state["now_playing_id"]:
@@ -204,8 +210,17 @@ if st.session_state["nav"] == "Create":
                 step=500,
                 key="create_max_tokens",
             )
-            low_vram = c6.checkbox("Low-VRAM Mode", key="create_low_vram")
-            device_choice = st.selectbox("Device", ["auto", "mps", "cpu"], key="create_device")
+            ode_steps = c6.selectbox("ODE Steps", [32, 16, 8], key="create_ode_steps")
+
+            if is_mlx:
+                precision = st.selectbox("MLX Precision", ["8bit", "bf16", "4bit"], key="create_precision")
+                low_vram = False
+                device_choice = "auto"
+            else:
+                precision = "bf16"
+                low_vram = st.checkbox("Low-VRAM Mode", key="create_low_vram")
+                device_choice = st.selectbox("Device", ["auto", "cuda", "mps", "xpu", "cpu"], key="create_device")
+
             abc_override = st.text_area("ABC Score (optional)", key="create_abc", height=120)
 
     with right:
@@ -215,7 +230,7 @@ if st.session_state["nav"] == "Create":
 
         if plan_clicked:
             if not models_ok:
-                st.error("Models missing in models/.")
+                st.error("Models not ready. Open Setup & System.")
             else:
                 prog = st.progress(0.0, text="0%")
                 status_box = st.empty()
@@ -236,6 +251,8 @@ if st.session_state["nav"] == "Create":
                         cfg_scale=cfg_scale,
                         device=device_choice,
                         low_vram=low_vram,
+                        precision=precision,
+                        ode_steps=ode_steps,
                         on_stage=_upd_plan,
                     )
                     st.session_state["pending_create_abc"] = plan_res["abc"]
@@ -249,7 +266,7 @@ if st.session_state["nav"] == "Create":
 
         if gen_clicked:
             if not models_ok:
-                st.error("Models missing in models/.")
+                st.error("Models not ready. Open Setup & System.")
             else:
                 prog = st.progress(0.0, text="0%")
                 status_box = st.empty()
@@ -272,6 +289,8 @@ if st.session_state["nav"] == "Create":
                         max_new_tokens=max_tokens if max_tokens > 0 else None,
                         device=device_choice,
                         low_vram=low_vram,
+                        precision=precision,
+                        ode_steps=ode_steps,
                         on_stage=_upd_gen,
                     )
                     saved = add_song(
@@ -321,10 +340,9 @@ elif st.session_state["nav"] == "Albums & Playlists":
         alb_artist = c2.text_input("Artist", value="Vin-Musicator")
         alb_genre = st.text_input("Base Style", value="English, indie pop, warm vocals, guitars and drums")
 
-        c3, c4, c5 = st.columns(3)
+        c3, c4 = st.columns(2)
         track_count = c3.number_input("Tracks", min_value=2, max_value=10, value=3, step=1)
-        alb_low_vram = c4.checkbox("Low-VRAM Mode", value=True, key="alb_lv")
-        alb_max_tokens = c5.number_input("Max Tokens / Track (0 = auto)", min_value=0, max_value=16000, value=0, step=500, key="alb_mt")
+        alb_ode = c4.selectbox("ODE Steps", [32, 16, 8], key="alb_ode")
 
         track_specs = []
         for idx in range(int(track_count)):
@@ -339,7 +357,7 @@ elif st.session_state["nav"] == "Albums & Playlists":
 
         if st.button("Generate Album", type="primary", use_container_width=True):
             if not models_ok:
-                st.error("Models missing in models/.")
+                st.error("Models not ready. Open Setup & System.")
             else:
                 album = create_album(title=alb_title, artist=alb_artist, genre=alb_genre)
                 overall_prog = st.progress(0.0, text="0%")
@@ -359,8 +377,7 @@ elif st.session_state["nav"] == "Albums & Playlists":
                         lyrics=spec["lyrics"],
                         cot="full",
                         seed=random.randint(1, 9999999),
-                        max_new_tokens=alb_max_tokens if alb_max_tokens > 0 else None,
-                        low_vram=alb_low_vram,
+                        ode_steps=alb_ode,
                         on_stage=_t_upd,
                     )
                     song = add_song(
@@ -384,7 +401,7 @@ elif st.session_state["nav"] == "Albums & Playlists":
         pl_name = st.text_input("Playlist Name", value="New Mix")
         c1, c2 = st.columns(2)
         pl_count = c1.number_input("Tracks", min_value=2, max_value=10, value=3, step=1, key="pl_cnt")
-        pl_low_vram = c2.checkbox("Low-VRAM Mode", value=True, key="pl_lv")
+        pl_ode = c2.selectbox("ODE Steps", [32, 16, 8], key="pl_ode")
 
         pl_specs = []
         for idx in range(int(pl_count)):
@@ -396,7 +413,7 @@ elif st.session_state["nav"] == "Albums & Playlists":
 
         if st.button("Generate Playlist", type="primary", use_container_width=True):
             if not models_ok:
-                st.error("Models missing in models/.")
+                st.error("Models not ready. Open Setup & System.")
             else:
                 pl = create_playlist(pl_name)
                 overall_prog = st.progress(0.0, text="0%")
@@ -416,7 +433,7 @@ elif st.session_state["nav"] == "Albums & Playlists":
                         lyrics=spec["lyrics"],
                         cot="full",
                         seed=random.randint(1, 9999999),
-                        low_vram=pl_low_vram,
+                        ode_steps=pl_ode,
                         on_stage=_pl_upd,
                     )
                     song = add_song(
@@ -550,22 +567,52 @@ elif st.session_state["nav"] == "Library":
                 st.toast(f"Added to {p_sel}")
 
 
-# ── System ────────────────────────────────────────────────────────────────────
-elif st.session_state["nav"] == "System":
-    st.header("System")
+# ── Setup & System ────────────────────────────────────────────────────────────
+elif st.session_state["nav"] == "Setup & System":
+    st.header("Setup & System")
+
+    st.subheader("Device Setup")
+    recommended = detect_recommended_profile()
+    active_prof = get_active_profile()
+    profile_ids = list(PROFILES.keys())
+    selected_prof = st.selectbox(
+        "Target Hardware",
+        profile_ids,
+        index=profile_ids.index(active_prof),
+        format_func=lambda pid: f"{PROFILES[pid]['label']}" + (" (Detected)" if pid == recommended else ""),
+    )
+    spec = PROFILES[selected_prof]
+    st.caption(spec["description"])
+    prune_unused = st.checkbox("Remove unused backend packages & model weights", value=True)
+
+    if st.button("Apply & Optimize Environment", type="primary"):
+        engine.unload()
+        log_box = st.empty()
+        try:
+            apply_profile(
+                selected_prof,
+                prune_unused_models=prune_unused,
+                on_log=lambda m: log_box.info(m),
+            )
+            st.success("Environment updated. Restart Streamlit if you switched backends.")
+        except Exception as exc:
+            st.error(f"Setup failed: {exc}")
+
+    st.divider()
     c1, c2 = st.columns(2)
     with c1:
+        st.subheader("Runtime")
         st.json(sys_info)
         if st.button("Unload Model from Memory"):
             engine.unload()
             st.success("Model unloaded.")
     with c2:
+        st.subheader("Paths")
         st.code(
             "\n".join(
                 [
                     f"Project : {PROJECT_DIR}",
-                    f"Model   : {YUE2_MODEL_DIR}",
-                    f"VAE     : {YUE2_VAE_DIR}",
+                    f"Model   : {sys_info.get('model_dir', '')}",
                     f"HF Cache: {HF_CACHE_DIR}",
                     f"Outputs : {OUTPUTS_DIR}",
                     f"HF_HOME : {os.environ.get('HF_HOME', '')}",
