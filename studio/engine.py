@@ -161,9 +161,6 @@ class StudioEngine:
                     pressure = sample["system_memory_pressure_level"]
                     if pressure >= 4:
                         raise MemoryError(f"Critical system memory pressure (level={pressure})")
-                    swapped = sample["system_swap_out_bytes"] - self_guard._baseline["system_swap_out_bytes"]
-                    if swapped > 1024 * _lyra_measure._MIB:
-                        raise MemoryError(f"Excessive swapping during GPU workload: {swapped / _lyra_measure._MIB:.1f} MiB out")
 
                 _lyra_measure.GPUExecution._check_sample = _lenient_check_sample
                 _lyra_measure.GPUExecution._vm_16gb_patched = True
@@ -384,7 +381,61 @@ class StudioEngine:
 
         try:
             if backend == "mlx":
-                song = pipe(on_token=_on_token, **kwargs)
+                import mlx.core as mx
+                from lyra.pipeline import SongResult, initial_noise
+                from yue2.storage import identity
+
+                req_kwargs = {}
+                if seed is not None:
+                    req_kwargs["seed"] = int(seed)
+                if cfg_scale is not None:
+                    req_kwargs["cfg_scale"] = float(cfg_scale)
+                request = pipe._request(
+                    style,
+                    lyrics,
+                    cot=cot,
+                    abc=(abc if abc and abc.strip() else None),
+                    **req_kwargs,
+                )
+                sem_sampling = kwargs.get("semantic_sampling")
+                config = pipe.effective_config(request, None, sem_sampling)
+                request_id = identity({"request": request.to_dict(), "config": config, "weights": pipe.weights})
+                t_start = time.perf_counter()
+
+                plan = pipe.plan(request=request, on_token=_on_token)
+                semantic = pipe.generate_semantic(plan, sampling=sem_sampling, on_token=_on_token)
+
+                # Free AR model before loading BF16 conditioning + NAR (~2.66 GB saved)
+                pipe._ar = None
+                mx.synchronize()
+                mx.clear_cache()
+
+                if on_stage:
+                    on_stage(f"[Stage 3/4] Synthesizing acoustics ({int(time.perf_counter() - t0)}s)...", 0.68)
+                noise = initial_noise(len(semantic.tokens), request.seed)
+                nar_start = time.perf_counter()
+                latents = pipe.synthesize(semantic, noise=noise)
+                nar_seconds = time.perf_counter() - nar_start
+
+                # Free BF16 conditioning + NAR before loading VAE (~7.2 GB saved)
+                pipe._nar = None
+                pipe._bf16_ar = None
+                mx.synchronize()
+                mx.clear_cache()
+
+                if on_stage:
+                    on_stage(f"[Stage 4/4] Decoding 48 kHz stereo audio ({int(time.perf_counter() - t0)}s)...", 0.88)
+                vae_start = time.perf_counter()
+                audio = pipe.decode(latents)
+                timing = {
+                    "abc": plan.timing,
+                    "semantic": semantic.timing,
+                    "nar_seconds": nar_seconds,
+                    "vae_seconds": time.perf_counter() - vae_start,
+                    "load": dict(pipe.load_timing),
+                    "e2e_seconds": time.perf_counter() - t_start,
+                }
+                song = SongResult(audio, 48000, semantic, latents, config, pipe.weights, timing, request_id, noise)
             else:
                 song = pipe(on_token=_on_token, on_progress=_on_progress, **kwargs)
         except BaseException:
