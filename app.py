@@ -1,18 +1,21 @@
 """Vin-Musicator — Local AI music, playlist, and album studio."""
 from __future__ import annotations
 
+import hashlib
+import html
 import json
 import os
 import random
 import time
+from datetime import datetime
 from pathlib import Path
 
 # Keep all caches inside the project folder before importing MLX/PyTorch.
 import studio.config  # noqa: F401
 import streamlit as st
 import streamlit.components.v1 as components
+from streamlit import runtime
 
-from studio.audio_server import start_audio_server
 from studio.config import HF_CACHE_DIR, OUTPUTS_DIR, PROJECT_DIR
 from studio.engine import StudioEngine, convert_audio_on_demand, get_system_info
 from studio.library import (
@@ -36,42 +39,136 @@ from studio.library import (
 )
 from studio.setup import PROFILES, apply_profile, detect_recommended_profile, get_active_profile
 
-st.set_page_config(page_title="Vin-Musicator", layout="wide")
+st.set_page_config(page_title="Vin-Musicator", page_icon="🎵", layout="wide")
 
-st.markdown(
-    """
+ACCENT = "#f25b73"
+ACCENT_GRAD = "linear-gradient(135deg, #ff8a5c 0%, #f25b73 45%, #c445d6 100%)"
+
+BASE_CSS = """
 <style>
-    .block-container { padding-top: 1.6rem; padding-bottom: 6rem; max-width: 1180px; }
-    section[data-testid="stSidebar"] .block-container { padding-top: 1.4rem; padding-bottom: 2rem; }
-    section[data-testid="stSidebar"] button {
-        justify-content: flex-start !important;
-        text-align: left !important;
-        border-radius: 10px !important;
-        padding: 0.5rem 0.85rem !important;
-        font-weight: 500 !important;
-    }
-    .vm-card {
-        background: rgba(255, 255, 255, 0.03);
-        border: 1px solid rgba(255, 255, 255, 0.09);
-        border-radius: 12px;
-        padding: 1rem 1.2rem;
-        margin-bottom: 0.85rem;
-    }
-    .vm-meta { color: #94a3b8; font-size: 0.85rem; margin-bottom: 0.5rem; }
-    .vm-lyrics {
-        white-space: pre-wrap;
-        line-height: 1.75;
-        font-size: 1rem;
-        color: #e2e8f0;
-        background: rgba(255, 255, 255, 0.025);
-        border: 1px solid rgba(255, 255, 255, 0.08);
-        border-radius: 12px;
-        padding: 1.25rem 1.4rem;
-    }
+  html, body, .stApp {
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "Segoe UI", Roboto, sans-serif;
+  }
+  .block-container { padding-top: 2.2rem; padding-bottom: 130px; max-width: 1240px; }
+  [data-testid="stHeader"] { background: transparent; }
+  [data-testid="stSidebarContent"] { padding-bottom: 96px; }
+  section[data-testid="stSidebar"] { border-right: 1px solid rgba(255,255,255,0.06); }
+  .stElementContainer:has(iframe[height="0"]) { display: none; }
+  h1, h2, h3 { letter-spacing: -0.02em; }
+
+  /* ── Brand + sidebar nav ─────────────────────────────── */
+  .vm-brand { display: flex; align-items: center; gap: 10px; margin: 0 0 18px 2px; }
+  .vm-brand-mark {
+    width: 34px; height: 34px; border-radius: 10px; background: ACCENT_GRAD;
+    display: flex; align-items: center; justify-content: center; font-size: 17px;
+    box-shadow: 0 6px 18px rgba(242,91,115,0.35);
+  }
+  .vm-brand-name { font-weight: 700; font-size: 17px; letter-spacing: -0.01em; }
+  .vm-brand-sub { font-size: 11.5px; color: #8b8b96; margin-top: 1px; }
+  [class*="st-key-nav-"] button {
+    justify-content: flex-start !important; border: none !important; background: transparent !important;
+    color: #a1a1aa !important; padding: 0.55rem 0.8rem !important; font-weight: 500 !important;
+    min-height: 40px;
+  }
+  [class*="st-key-nav-"] button > div, [class*="st-key-coll-"] button > div { justify-content: flex-start !important; width: 100%; gap: 10px; }
+  [class*="st-key-nav-"] button:hover { background: rgba(255,255,255,0.05) !important; color: #fff !important; }
+  [class*="st-key-nav-on-"] button { background: rgba(255,255,255,0.08) !important; color: #fff !important; }
+  [class*="st-key-nav-on-"] button [data-testid="stIconMaterial"] { color: ACCENT; }
+  .vm-side-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: #6b6b76; margin: 18px 0 6px 4px; }
+  .vm-side-stats { font-size: 12px; color: #8b8b96; line-height: 1.7; padding-left: 4px; }
+  .vm-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
+
+  /* ── Page header ─────────────────────────────────────── */
+  .vm-page-head h1 { font-size: 2.1rem; font-weight: 750; margin: 0; padding: 0; }
+  .vm-page-head p { color: #8b8b96; margin: 4px 0 18px 0; font-size: 0.95rem; }
+  .vm-section { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.08em; color: #8b8b96; font-weight: 600; margin: 6px 0 8px 2px; }
+
+  /* ── Buttons ─────────────────────────────────────────── */
+  [data-testid="stBaseButton-primary"] {
+    background: ACCENT_GRAD !important; border: none !important; color: #fff !important; font-weight: 600 !important;
+    box-shadow: 0 6px 20px rgba(242,91,115,0.25);
+  }
+  [data-testid="stBaseButton-primary"]:hover { filter: brightness(1.08); }
+  [data-testid="stBaseButton-primary"]:disabled { filter: grayscale(0.6) brightness(0.7); box-shadow: none; }
+  .st-key-generate button { min-height: 54px; font-size: 1.05rem !important; border-radius: 14px !important; }
+
+  /* ── Covers ──────────────────────────────────────────── */
+  .vm-cover {
+    position: relative; border-radius: 12px; overflow: hidden; aspect-ratio: 1 / 1; width: 100%;
+    display: flex; align-items: flex-end; justify-content: flex-start;
+    box-shadow: 0 18px 40px rgba(0,0,0,0.45);
+  }
+  .vm-cover::after {
+    content: ""; position: absolute; inset: 0;
+    background: radial-gradient(circle at 75% 20%, rgba(255,255,255,0.22), transparent 45%),
+                radial-gradient(circle at 15% 90%, rgba(0,0,0,0.35), transparent 50%);
+  }
+  .vm-cover span {
+    position: relative; z-index: 1; font-weight: 800; color: rgba(255,255,255,0.92);
+    padding: 0 0 6% 8%; font-size: 3.4rem; letter-spacing: -0.04em; text-shadow: 0 2px 14px rgba(0,0,0,0.3);
+  }
+
+  /* ── Song rows ───────────────────────────────────────── */
+  [class*="st-key-row-"] { padding: 6px 10px 6px 8px; border-radius: 12px; transition: background 0.15s ease; }
+  [class*="st-key-row-"]:hover { background: rgba(255,255,255,0.045); }
+  [class*="st-key-row-"] [data-testid="stHorizontalBlock"] { flex-wrap: nowrap !important; gap: 10px !important; }
+  [class*="st-key-row-"] [data-testid="stColumn"] { flex: 0 0 40px !important; min-width: 40px !important; width: 40px !important; }
+  [class*="st-key-row-"] [data-testid="stColumn"]:has([class*="st-key-vmplay-"]) { flex-basis: 54px !important; min-width: 54px !important; width: 54px !important; }
+  [class*="st-key-row-"] [data-testid="stColumn"]:has(.vm-idx) { flex-basis: 26px !important; min-width: 26px !important; width: 26px !important; }
+  [class*="st-key-row-"] [data-testid="stColumn"]:has(.vm-dur) { flex-basis: 46px !important; min-width: 46px !important; width: 46px !important; }
+  [class*="st-key-row-"] [data-testid="stColumn"]:has(.vm-title) { flex: 1 1 auto !important; min-width: 0 !important; width: auto !important; }
+  [class*="st-key-vmplay-"] button {
+    width: 52px !important; height: 52px; min-height: 52px; padding: 0 !important; border: none !important;
+    border-radius: 9px !important; color: transparent !important; box-shadow: 0 4px 12px rgba(0,0,0,0.35);
+  }
+  [class*="st-key-vmplay-"] button * { color: inherit !important; font-size: 26px !important; }
+  [class*="st-key-vmplay-"] button:hover { color: #fff !important; box-shadow: inset 0 0 0 100px rgba(0,0,0,0.38); }
+  .vm-title { font-weight: 600; font-size: 0.97rem; color: #f4f4f5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 1.3; }
+  .vm-chips { margin-top: 5px; display: flex; flex-wrap: wrap; gap: 5px; max-height: 24px; overflow: hidden; }
+  .vm-chips.vm-wrap { max-height: none; }
+  .vm-chip {
+    font-size: 11.5px; color: #c4c4cc; background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.06);
+    padding: 1px 8px; border-radius: 999px; white-space: nowrap;
+  }
+  .vm-dur { color: #8b8b96; font-size: 0.85rem; font-variant-numeric: tabular-nums; text-align: right; }
+  .vm-idx { color: #6b6b76; font-size: 0.9rem; text-align: center; font-variant-numeric: tabular-nums; }
+  [class*="st-key-fav-"] button, [class*="st-key-rm-"] button, [class*="st-key-more-"] button {
+    border: none !important; background: transparent !important; color: #8b8b96 !important; min-height: 36px;
+  }
+  [class*="st-key-fav-"] button:hover, [class*="st-key-rm-"] button:hover, [class*="st-key-more-"] button:hover {
+    color: #fff !important; background: rgba(255,255,255,0.06) !important;
+  }
+  [class*="st-key-fav-on-"] button { color: ACCENT !important; }
+  [class*="st-key-more-"] [data-testid="stPopoverButton"] svg { display: none; }
+
+  /* ── Cards & hero ────────────────────────────────────── */
+  .vm-kicker { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.12em; color: ACCENT; font-weight: 700; }
+  .vm-hero-title { font-size: 2.3rem; font-weight: 800; letter-spacing: -0.03em; line-height: 1.1; margin: 6px 0 6px 0; }
+  .vm-hero-meta { color: #a1a1aa; font-size: 0.92rem; margin-bottom: 12px; }
+  .vm-lyrics {
+    white-space: pre-wrap; line-height: 1.85; font-size: 1.02rem; color: #e4e4e7;
+    background: rgba(255,255,255,0.025); border: 1px solid rgba(255,255,255,0.07);
+    border-radius: 14px; padding: 1.3rem 1.5rem; max-height: 560px; overflow-y: auto;
+  }
+  .vm-lyrics .vm-tag { color: ACCENT; font-size: 0.78rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; }
+  .vm-empty {
+    border: 1px dashed rgba(255,255,255,0.12); border-radius: 14px; padding: 2.2rem 1.5rem; text-align: center; color: #8b8b96;
+  }
+  .vm-empty b { color: #e4e4e7; display: block; font-size: 1.05rem; margin-bottom: 4px; }
+  [class*="st-key-coll-"] button { justify-content: flex-start !important; min-height: 46px; }
+  [class*="st-key-coll-off-"] button { background: transparent !important; border-color: rgba(255,255,255,0.07) !important; }
+  .vm-stat { background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.07); border-radius: 14px; padding: 14px 16px; }
+  .vm-stat-label { font-size: 0.75rem; color: #8b8b96; text-transform: uppercase; letter-spacing: 0.08em; }
+  .vm-stat-value { font-size: 1.3rem; font-weight: 700; margin-top: 4px; }
 </style>
-""",
-    unsafe_allow_html=True,
-)
+""".replace("ACCENT_GRAD", ACCENT_GRAD).replace("ACCENT", ACCENT)
+
+st.markdown(BASE_CSS, unsafe_allow_html=True)
+
+STYLE_SUGGESTIONS = [
+    "pop", "indie", "lo-fi", "cinematic", "R&B", "rock", "acoustic", "electronic", "synthwave",
+    "jazz", "hip hop", "ballad", "dreamy", "upbeat", "melancholic", "female vocals", "male vocals", "piano",
+]
 
 
 @st.cache_resource
@@ -79,9 +176,14 @@ def get_engine() -> StudioEngine:
     return StudioEngine()
 
 
-@st.cache_resource
-def get_audio_port() -> int:
-    return start_audio_server()
+def _media_url(song: dict) -> str:
+    """Register audio file with Streamlit's built-in media_file_mgr (same-origin /media/...)."""
+    path = song.get("audio_path", "")
+    if not path or not Path(path).is_file():
+        return ""
+    if runtime.exists():
+        return runtime.get_instance().media_file_mgr.add(path, "audio/flac", f"vm_{song['id']}")
+    return ""
 
 
 PERSISTED_KEYS = (
@@ -109,6 +211,7 @@ def _init_state() -> None:
         "nav": "Create",
         "now_playing_id": None,
         "play_nonce": 0,
+        "play_order": None,
         "create_title": "City Lights",
         "create_style": "English, warm piano pop, expressive female voice, acoustic piano, bass and drums, 88 BPM",
         "create_lyrics": "[Verse]\nNeon fades along the lane\nFootsteps keep the time of rain\n\n[Chorus]\nLet the day come into view\nEvery road begins with you",
@@ -125,16 +228,14 @@ def _init_state() -> None:
         "create_ode_steps": 32,
         "last_generated": None,
     }
-    if not st.session_state.get("_draft_loaded"):
-        saved = load_draft_state()
-        for k, v in saved.items():
-            if k in defaults and v is not None:
-                defaults[k] = v
-        if saved.get("last_generated_id") and st.session_state.get("last_generated") is None:
-            found = get_song(saved["last_generated_id"])
-            if found:
-                defaults["last_generated"] = found
-        st.session_state["_draft_loaded"] = True
+    saved = load_draft_state()
+    for k, v in saved.items():
+        if k in defaults and v is not None:
+            defaults[k] = v
+    if saved.get("last_generated_id") and st.session_state.get("last_generated") is None:
+        found = get_song(saved["last_generated_id"])
+        if found:
+            defaults["last_generated"] = found
 
     for k, v in defaults.items():
         if k not in st.session_state:
@@ -145,22 +246,43 @@ def _init_state() -> None:
 
 
 def _persist_draft_state() -> None:
-    snapshot = {k: st.session_state.get(k) for k in PERSISTED_KEYS}
+    snapshot = load_draft_state()
+    for k in PERSISTED_KEYS:
+        val = st.session_state.get(k)
+        if val is not None:
+            snapshot[k] = val
     last_song = st.session_state.get("last_generated")
-    snapshot["last_generated_id"] = last_song.get("id") if isinstance(last_song, dict) else None
+    if isinstance(last_song, dict) and last_song.get("id"):
+        snapshot["last_generated_id"] = last_song["id"]
     if st.session_state.get("_last_saved_snapshot") != snapshot:
         save_draft_state(snapshot)
         st.session_state["_last_saved_snapshot"] = snapshot
 
 
-def _trigger_play(song_id: str) -> None:
+def _trigger_play(song_id: str, order: list[str] | None = None) -> None:
     st.session_state["now_playing_id"] = song_id
     st.session_state["play_nonce"] = int(time.time() * 1000)
+    if order:
+        st.session_state["play_order"] = list(order)
 
 
 def _fmt_duration(seconds: float) -> str:
-    sec = max(0, int(round(seconds)))
+    sec = max(0, int(round(seconds or 0)))
     return f"{sec // 60}:{sec % 60:02d}"
+
+
+def _fmt_total(seconds: float) -> str:
+    sec = max(0, int(round(seconds or 0)))
+    if sec >= 3600:
+        return f"{sec // 3600} hr {(sec % 3600) // 60} min"
+    return f"{sec // 60} min {sec % 60} sec"
+
+
+def _fmt_date(iso: str) -> str:
+    try:
+        return datetime.fromisoformat(iso).strftime("%b %d, %Y")
+    except (TypeError, ValueError):
+        return ""
 
 
 def _read_abc(song: dict) -> str:
@@ -168,6 +290,67 @@ def _read_abc(song: dict) -> str:
     return abc_file.read_text(encoding="utf-8") if abc_file.is_file() else ""
 
 
+# ── Visual helpers ────────────────────────────────────────────────────────────
+def _cover_bg(seed: str) -> str:
+    """Deterministic gradient 'cover art' for a song / album id."""
+    h = int(hashlib.md5(seed.encode()).hexdigest()[:8], 16)
+    h1 = h % 360
+    h2 = (h1 + 35 + (h >> 9) % 90) % 360
+    ang = (h >> 17) % 360
+    return f"linear-gradient({ang}deg, hsl({h1} 80% 60%), hsl({h2} 70% 30%))"
+
+
+def _cover_html(seed: str, title: str, font_rem: float = 3.4) -> str:
+    initial = html.escape((title.strip()[:1] or "♪").upper())
+    return (
+        f"<div class='vm-cover' style='background:{_cover_bg(seed)}'>"
+        f"<span style='font-size:{font_rem}rem'>{initial}</span></div>"
+    )
+
+
+def _style_tags(style: str, limit: int = 4) -> list[str]:
+    tags = [t.strip() for t in (style or "").replace("\n", ",").split(",") if t.strip()]
+    return [t if len(t) <= 30 else t[:28] + "…" for t in tags[:limit]]
+
+
+def _chips_html(style: str, limit: int = 4, wrap: bool = False) -> str:
+    return f"<div class='vm-chips{' vm-wrap' if wrap else ''}'>" + "".join(
+        f"<span class='vm-chip'>{html.escape(t)}</span>" for t in _style_tags(style, limit)
+    ) + "</div>"
+
+
+def _lyrics_html(lyrics: str) -> str:
+    out = []
+    for line in lyrics.splitlines():
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            out.append(f"<span class='vm-tag'>{html.escape(s[1:-1])}</span>")
+        else:
+            out.append(html.escape(line))
+    return "<div class='vm-lyrics'>" + "\n".join(out) + "</div>"
+
+
+def _page_header(title: str, subtitle: str) -> None:
+    st.markdown(
+        f"<div class='vm-page-head'><h1>{html.escape(title)}</h1><p>{html.escape(subtitle)}</p></div>",
+        unsafe_allow_html=True,
+    )
+
+
+def _section(label: str) -> None:
+    st.markdown(f"<div class='vm-section'>{html.escape(label)}</div>", unsafe_allow_html=True)
+
+
+def _empty(title: str, body: str) -> None:
+    st.markdown(f"<div class='vm-empty'><b>{html.escape(title)}</b>{html.escape(body)}</div>", unsafe_allow_html=True)
+
+
+def _cover_tile_css(songs: list[dict]) -> str:
+    rules = [f'[class*="st-key-vmplay-{s["id"]}-"] button {{ background: {_cover_bg(s["id"])} !important; }}' for s in songs]
+    return "<style>" + "\n".join(rules) + "</style>"
+
+
+# ── Song actions ──────────────────────────────────────────────────────────────
 def _render_downloads(song: dict, key_prefix: str) -> None:
     audio_path = Path(song["audio_path"])
     if not audio_path.is_file():
@@ -176,10 +359,12 @@ def _render_downloads(song: dict, key_prefix: str) -> None:
     c1, c2, c3 = st.columns(3)
     c1.download_button(
         "FLAC",
-        data=audio_path.read_bytes(),
+        data=lambda p=audio_path: p.read_bytes(),
         file_name=f"{song['title']}.flac",
         mime="audio/flac",
         key=f"{key_prefix}_flac",
+        on_click="ignore",
+        icon=":material/download:",
         use_container_width=True,
     )
     for col, ext, mime in ((c2, "mp3", "audio/mpeg"), (c3, "wav", "audio/wav")):
@@ -187,225 +372,185 @@ def _render_downloads(song: dict, key_prefix: str) -> None:
         if target.is_file():
             col.download_button(
                 ext.upper(),
-                data=target.read_bytes(),
+                data=lambda p=target: p.read_bytes(),
                 file_name=f"{song['title']}.{ext}",
                 mime=mime,
                 key=f"{key_prefix}_dl_{ext}",
+                on_click="ignore",
+                icon=":material/download:",
                 use_container_width=True,
             )
-        elif col.button(f"Export {ext.upper()}", key=f"{key_prefix}_mk_{ext}", use_container_width=True):
-            convert_audio_on_demand(audio_path, ext)
+        elif col.button(f"{ext.upper()}", key=f"{key_prefix}_mk_{ext}", icon=":material/sync:", help=f"Convert to {ext.upper()}", use_container_width=True):
+            with st.spinner(f"Converting to {ext.upper()}…"):
+                convert_audio_on_demand(audio_path, ext)
             st.rerun()
 
 
 def _render_collection_picker(song: dict, key_prefix: str, albums: list[dict], playlists: list[dict]) -> None:
-    c_alb, c_pl = st.columns(2, gap="medium")
-    with c_alb:
-        if albums:
-            alb_map = {a["title"]: a["id"] for a in albums}
-            a1, a2 = st.columns([2.2, 1.2])
-            sel_alb = a1.selectbox("Album", list(alb_map.keys()), key=f"{key_prefix}_alb_sel", label_visibility="collapsed")
-            if a2.button("Add to Album", key=f"{key_prefix}_alb_add", use_container_width=True):
-                append_song_to_album(alb_map[sel_alb], song["id"])
-                st.toast(f"Added to '{sel_alb}'")
-        else:
-            st.caption("No albums yet.")
+    if albums:
+        alb_map = {a["title"]: a["id"] for a in albums}
+        a1, a2 = st.columns([3, 1.5], vertical_alignment="bottom")
+        sel_alb = a1.selectbox("Album", list(alb_map.keys()), key=f"{key_prefix}_alb_sel")
+        if a2.button("Add", key=f"{key_prefix}_alb_add", icon=":material/add:", use_container_width=True):
+            append_song_to_album(alb_map[sel_alb], song["id"])
+            st.toast(f"Added to '{sel_alb}'", icon=":material/album:")
+    else:
+        a1, a2 = st.columns([3, 1.5], vertical_alignment="bottom")
+        new_alb = a1.text_input("Album", placeholder="New album name…", key=f"{key_prefix}_new_alb")
+        if a2.button("Create", key=f"{key_prefix}_mk_alb", icon=":material/add:", use_container_width=True) and new_alb.strip():
+            alb = create_album(title=new_alb, artist="Vin-Musicator", genre="")
+            append_song_to_album(alb["id"], song["id"])
+            st.toast(f"Created '{new_alb}' & added song", icon=":material/album:")
+            st.rerun()
 
-    with c_pl:
-        if playlists:
-            pl_map = {p["name"]: p["id"] for p in playlists}
-            p1, p2 = st.columns([2.2, 1.2])
-            sel_pl = p1.selectbox("Playlist", list(pl_map.keys()), key=f"{key_prefix}_pl_sel", label_visibility="collapsed")
-            if p2.button("Add to Playlist", key=f"{key_prefix}_pl_add", use_container_width=True):
-                add_song_to_playlist(pl_map[sel_pl], song["id"])
-                st.toast(f"Added to '{sel_pl}'")
-        else:
-            st.caption("No playlists yet.")
+    if playlists:
+        pl_map = {p["name"]: p["id"] for p in playlists}
+        p1, p2 = st.columns([3, 1.5], vertical_alignment="bottom")
+        sel_pl = p1.selectbox("Playlist", list(pl_map.keys()), key=f"{key_prefix}_pl_sel")
+        if p2.button("Add", key=f"{key_prefix}_pl_add", icon=":material/add:", use_container_width=True):
+            add_song_to_playlist(pl_map[sel_pl], song["id"])
+            st.toast(f"Added to '{sel_pl}'", icon=":material/queue_music:")
+    else:
+        p1, p2 = st.columns([3, 1.5], vertical_alignment="bottom")
+        new_pl = p1.text_input("Playlist", placeholder="New playlist name…", key=f"{key_prefix}_new_pl")
+        if p2.button("Create", key=f"{key_prefix}_mk_pl", icon=":material/add:", use_container_width=True) and new_pl.strip():
+            pl = create_playlist(new_pl)
+            add_song_to_playlist(pl["id"], song["id"])
+            st.toast(f"Created '{new_pl}' & added song", icon=":material/queue_music:")
+            st.rerun()
 
 
-def _mount_bottom_player(songs: list[dict], audio_port: int) -> None:
-    """Inject a persistent Suno-style bottom player bar into window.parent.document."""
-    queue = [
-        {
-            "id": s["id"],
-            "title": s["title"],
-            "style": s.get("style", ""),
-            "duration": _fmt_duration(s.get("duration_seconds", 0)),
-            "url": f"http://127.0.0.1:{audio_port}/audio/{s['id']}",
-        }
-        for s in songs
-        if Path(s.get("audio_path", "")).is_file()
-    ]
+def _remix(song: dict) -> None:
+    st.session_state["create_title"] = f"{song['title']} (Remix)"
+    st.session_state["create_style"] = song.get("style", "")
+    st.session_state["create_lyrics"] = song.get("lyrics", "")
+    st.session_state["create_cot"] = "melody"
+    st.session_state["create_abc"] = _read_abc(song)
+    st.session_state["nav"] = "Create"
+
+
+def _song_menu(song: dict, ctx: str) -> None:
+    """Contents of the ⋯ popover on a song row."""
+    sid = song["id"]
+    st.markdown(f"**{html.escape(song['title'])}**")
+    st.caption(f"{_fmt_duration(song.get('duration_seconds', 0))} · seed {song.get('seed', '–')} · {_fmt_date(song.get('created_at', ''))}")
+    _section("Add to")
+    _render_collection_picker(song, f"{ctx}_{sid}", albums, playlists)
+    _section("Download")
+    _render_downloads(song, f"{ctx}_{sid}")
+    st.divider()
+    a1, a2 = st.columns(2)
+    if a1.button("Remix", key=f"{ctx}_remix_{sid}", icon=":material/auto_awesome:", use_container_width=True):
+        _remix(song)
+        st.rerun()
+    if a2.button("Delete", key=f"{ctx}_del_{sid}", icon=":material/delete:", use_container_width=True):
+        delete_song(sid)
+        if st.session_state.get("now_playing_id") == sid:
+            st.session_state["now_playing_id"] = None
+        st.rerun()
+
+
+def _song_row(
+    song: dict,
+    ctx: str,
+    order: list[str],
+    *,
+    index: int | None = None,
+    removable: bool = False,
+    menu: bool = True,
+    chips: int = 4,
+) -> bool:
+    """Render one song row. Returns True if the remove (✕) button was clicked."""
+    sid = song["id"]
+    removed = False
+    with st.container(key=f"row-{sid}-{ctx}"):
+        widths: list[float] = [0.4] if index is not None else []
+        widths += [0.75, 6.0, 0.7, 0.45]
+        if menu:
+            widths.append(0.45)
+        if removable:
+            widths.append(0.45)
+        cols = list(st.columns(widths, vertical_alignment="center", gap="small"))
+        if index is not None:
+            cols.pop(0).markdown(f"<div class='vm-idx'>{index}</div>", unsafe_allow_html=True)
+        c_cover, c_info, c_dur, c_fav = cols[:4]
+        rest = cols[4:]
+
+        if c_cover.button(":material/play_arrow:", key=f"vmplay-{sid}-{ctx}"):
+            _trigger_play(sid, order)
+        c_info.markdown(
+            f"<div class='vm-title'>{html.escape(song['title'])}</div>" + _chips_html(song.get("style", ""), chips),
+            unsafe_allow_html=True,
+        )
+        c_dur.markdown(f"<div class='vm-dur'>{_fmt_duration(song.get('duration_seconds', 0))}</div>", unsafe_allow_html=True)
+        fav = bool(song.get("favorite"))
+        if c_fav.button(
+            ":material/favorite:" if fav else ":material/favorite_border:",
+            key=f"fav-{'on' if fav else 'off'}-{sid}-{ctx}",
+            help="Unfavorite" if fav else "Favorite",
+        ):
+            toggle_favorite(sid)
+            st.rerun()
+        if menu:
+            with rest.pop(0).container(key=f"more-{sid}-{ctx}"):
+                with st.popover(":material/more_horiz:", use_container_width=True):
+                    _song_menu(song, ctx)
+        if removable:
+            with rest.pop(0):
+                removed = st.button(":material/close:", key=f"rm-{sid}-{ctx}", help="Remove from list")
+    return removed
+
+
+# ── Bottom player ─────────────────────────────────────────────────────────────
+_PLAYER_VERSION = 8
+_PLAYER_JS_PATH = Path(__file__).parent / "studio" / "player.js"
+
+
+def _player_src() -> str:
+    """Player JS as a JS string literal, safe to embed inside a <script> tag."""
+    js = _PLAYER_JS_PATH.read_text().replace("PLAYER_VERSION", str(_PLAYER_VERSION))
+    return json.dumps(js).replace("</", "<\\/")
+
+
+def _mount_bottom_player(songs: list[dict]) -> None:
+    """Inject a persistent bottom player bar into window.parent.document."""
+    queue = []
+    for s in songs:
+        url = _media_url(s)
+        if url:
+            queue.append(
+                {
+                    "id": s["id"],
+                    "title": s["title"],
+                    "style": ", ".join(_style_tags(s.get("style", ""), 3)),
+                    "duration": _fmt_duration(s.get("duration_seconds", 0)),
+                    "cover": _cover_bg(s["id"]),
+                    "url": url,
+                }
+            )
     payload = json.dumps(
         {
             "queue": queue,
+            "order": st.session_state.get("play_order") or [q["id"] for q in queue],
             "requestedId": st.session_state.get("now_playing_id"),
             "playNonce": st.session_state.get("play_nonce", 0),
         }
     )
 
+    player_src = _player_src()
     components.html(
         f"""
 <script>
 (function() {{
   const data = {payload};
-  const doc = window.parent.document;
   const win = window.parent;
-
-  if (!win.__vmPlayer) {{
-    const style = doc.createElement('style');
-    style.id = 'vm-player-style';
-    style.textContent = `
-      #vm-bottom-bar {{
-        position: fixed; bottom: 0; left: 0; right: 0; height: 72px; z-index: 99999;
-        background: rgba(15, 17, 23, 0.96); backdrop-filter: blur(14px);
-        border-top: 1px solid rgba(255,255,255,0.1);
-        display: flex; align-items: center; justify-content: space-between;
-        padding: 0 24px; gap: 20px; color: #f8fafc;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      }}
-      #vm-bar-info {{ min-width: 190px; max-width: 280px; cursor: pointer; overflow: hidden; }}
-      #vm-bar-title {{ font-weight: 600; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
-      #vm-bar-sub {{ font-size: 12px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
-      #vm-bar-info:hover #vm-bar-title {{ color: #a78bfa; }}
-      #vm-bar-center {{ flex: 1; max-width: 560px; display: flex; flex-direction: column; align-items: center; gap: 5px; }}
-      #vm-bar-controls {{ display: flex; align-items: center; gap: 14px; }}
-      .vm-btn {{
-        background: transparent; border: none; color: #cbd5e1; cursor: pointer;
-        font-size: 15px; padding: 4px 8px; border-radius: 6px;
-      }}
-      .vm-btn:hover {{ color: #ffffff; background: rgba(255,255,255,0.08); }}
-      #vm-play-btn {{
-        background: #f8fafc; color: #0f172a; border-radius: 999px;
-        width: 32px; height: 32px; font-size: 13px; font-weight: 700;
-        display: flex; align-items: center; justify-content: center;
-      }}
-      #vm-play-btn:hover {{ background: #e2e8f0; color: #0f172a; }}
-      #vm-seek-row {{ width: 100%; display: flex; align-items: center; gap: 10px; font-size: 11px; color: #94a3b8; }}
-      #vm-seek {{ flex: 1; accent-color: #a78bfa; cursor: pointer; height: 4px; }}
-      #vm-bar-right {{ display: flex; align-items: center; gap: 12px; min-width: 180px; justify-content: flex-end; }}
-      #vm-vol {{ width: 76px; accent-color: #a78bfa; cursor: pointer; height: 4px; }}
-      #vm-auto {{ font-size: 11px; color: #a78bfa; border: 1px solid rgba(167,139,250,0.35); padding: 2px 7px; border-radius: 999px; cursor: pointer; }}
-      #vm-auto.off {{ color: #64748b; border-color: rgba(100,116,139,0.35); }}
-    `;
-    doc.head.appendChild(style);
-
-    const bar = doc.createElement('div');
-    bar.id = 'vm-bottom-bar';
-    bar.innerHTML = `
-      <div id="vm-bar-info" title="Open Now Playing">
-        <div id="vm-bar-title">No track selected</div>
-        <div id="vm-bar-sub">Pick a song from Library or Create</div>
-      </div>
-      <div id="vm-bar-center">
-        <div id="vm-bar-controls">
-          <button class="vm-btn" id="vm-prev-btn" title="Previous">⏮</button>
-          <button class="vm-btn" id="vm-play-btn" title="Play/Pause">▶</button>
-          <button class="vm-btn" id="vm-next-btn" title="Next">⏭</button>
-        </div>
-        <div id="vm-seek-row">
-          <span id="vm-cur">0:00</span>
-          <input type="range" id="vm-seek" min="0" max="100" value="0" step="0.1" />
-          <span id="vm-dur">0:00</span>
-        </div>
-      </div>
-      <div id="vm-bar-right">
-        <span id="vm-auto" title="Auto-play next track">Auto-Next</span>
-        <input type="range" id="vm-vol" min="0" max="1" step="0.02" value="0.9" title="Volume" />
-      </div>
-    `;
-    doc.body.appendChild(bar);
-
-    const audio = new Audio();
-    audio.preload = 'metadata';
-    const state = { queue: [], currentId: null, lastNonce: 0, autoNext: true, seeking: false };
-
-    const fmt = (s) => {{
-      if (!isFinite(s) || s < 0) return '0:00';
-      const m = Math.floor(s / 60);
-      const sec = Math.floor(s % 60);
-      return m + ':' + (sec < 10 ? '0' : '') + sec;
-    }};
-
-    const playTrack = (id, autoPlay) => {{
-      const track = state.queue.find(t => t.id === id) || state.queue[0];
-      if (!track) return;
-      if (state.currentId !== track.id) {{
-        state.currentId = track.id;
-        audio.src = track.url;
-        doc.getElementById('vm-bar-title').textContent = track.title;
-        doc.getElementById('vm-bar-sub').textContent = track.style || 'Vin-Musicator';
-        doc.getElementById('vm-dur').textContent = track.duration;
-      }}
-      if (autoPlay) {{
-        audio.play().catch(() => {{}});
-      }}
-    }};
-
-    const playStep = (delta) => {{
-      if (!state.queue.length) return;
-      const idx = state.queue.findIndex(t => t.id === state.currentId);
-      const nextIdx = idx === -1 ? 0 : (idx + delta + state.queue.length) % state.queue.length;
-      playTrack(state.queue[nextIdx].id, true);
-    }};
-
-    doc.getElementById('vm-play-btn').onclick = () => {{
-      if (!state.currentId && state.queue.length) {{
-        playTrack(state.queue[0].id, true);
-      }} else if (audio.paused) {{
-        audio.play().catch(() => {{}});
-      }} else {{
-        audio.pause();
-      }}
-    }};
-    doc.getElementById('vm-prev-btn').onclick = () => playStep(-1);
-    doc.getElementById('vm-next-btn').onclick = () => playStep(1);
-    doc.getElementById('vm-auto').onclick = (e) => {{
-      state.autoNext = !state.autoNext;
-      e.target.classList.toggle('off', !state.autoNext);
-    }};
-    doc.getElementById('vm-vol').oninput = (e) => {{ audio.volume = parseFloat(e.target.value); }};
-
-    const seekEl = doc.getElementById('vm-seek');
-    seekEl.onmousedown = () => {{ state.seeking = true; }};
-    seekEl.onmouseup = () => {{ state.seeking = false; }};
-    seekEl.oninput = (e) => {{
-      if (isFinite(audio.duration) && audio.duration > 0) {{
-        audio.currentTime = (parseFloat(e.target.value) / 100) * audio.duration;
-      }}
-    }};
-
-    doc.getElementById('vm-bar-info').onclick = () => {{
-      const btns = Array.from(doc.querySelectorAll('section[data-testid="stSidebar"] button'));
-      const npBtn = btns.find(b => b.innerText.trim() === 'Now Playing');
-      if (npBtn) npBtn.click();
-    }};
-
-    audio.onplay = () => {{ doc.getElementById('vm-play-btn').textContent = '⏸'; }};
-    audio.onpause = () => {{ doc.getElementById('vm-play-btn').textContent = '▶'; }};
-    audio.ontimeupdate = () => {{
-      if (state.seeking) return;
-      doc.getElementById('vm-cur').textContent = fmt(audio.currentTime);
-      if (isFinite(audio.duration) && audio.duration > 0) {{
-        doc.getElementById('vm-dur').textContent = fmt(audio.duration);
-        seekEl.value = (audio.currentTime / audio.duration) * 100;
-      }}
-    }};
-    audio.onended = () => {{
-      if (state.autoNext) playStep(1);
-    }};
-
-    win.__vmPlayer = {{ audio, state, playTrack }};
+  const doc = win.document;
+  if (!win.__vmPlayer || win.__vmPlayer.version !== {_PLAYER_VERSION}) {{
+    const s = doc.createElement('script');
+    s.textContent = {player_src};
+    doc.head.appendChild(s);
   }}
-
-  const player = win.__vmPlayer;
-  player.state.queue = data.queue;
-  if (data.playNonce && data.playNonce !== player.state.lastNonce && data.requestedId) {{
-    player.state.lastNonce = data.playNonce;
-    player.playTrack(data.requestedId, true);
-  }} else if (!player.state.currentId && data.requestedId) {{
-    player.playTrack(data.requestedId, false);
-  }}
+  win.__vmPlayer.update(data);
 }})();
 </script>
 """,
@@ -415,46 +560,86 @@ def _mount_bottom_player(songs: list[dict], audio_port: int) -> None:
 
 _init_state()
 engine = get_engine()
-audio_port = get_audio_port()
-songs = list_songs()
+songs = sorted(list_songs(), key=lambda s: s.get("created_at", ""), reverse=True)
 albums = list_albums()
 playlists = list_playlists()
+song_by_id = {s["id"]: s for s in songs}
+all_ids = [s["id"] for s in songs]
 sys_info = get_system_info()
 models_ok = bool(sys_info.get("ready"))
 is_mlx = sys_info.get("backend") == "mlx"
 
-# ── Sidebar ───────────────────────────────────────────────────────────────────
-with st.sidebar:
-    st.markdown("### Vin-Musicator")
-    st.caption("Local AI Music Studio")
-    st.divider()
+st.markdown(_cover_tile_css(songs), unsafe_allow_html=True)
 
-    nav_options = ["Create", "Library", "Albums & Playlists", "Now Playing", "Setup & System"]
-    for item in nav_options:
-        btn_type = "primary" if st.session_state["nav"] == item else "secondary"
-        if st.button(item, key=f"nav_btn_{item}", type=btn_type, use_container_width=True):
+# ── Sidebar ───────────────────────────────────────────────────────────────────
+NAV = [
+    ("Create", ":material/auto_awesome:"),
+    ("Library", ":material/library_music:"),
+    ("Albums & Playlists", ":material/album:"),
+    ("Now Playing", ":material/graphic_eq:"),
+    ("Setup & System", ":material/tune:"),
+]
+
+with st.sidebar:
+    st.markdown(
+        "<div class='vm-brand'><div class='vm-brand-mark'>♪</div>"
+        "<div><div class='vm-brand-name'>Vin-Musicator</div><div class='vm-brand-sub'>Local AI Music Studio</div></div></div>",
+        unsafe_allow_html=True,
+    )
+    for item, icon in NAV:
+        active = st.session_state["nav"] == item
+        slug = item.lower().replace(" & ", "-").replace(" ", "-")
+        if st.button(item, key=f"nav-{'on' if active else 'off'}-{slug}", icon=icon, use_container_width=True):
             st.session_state["nav"] = item
             st.rerun()
 
-    st.divider()
-    st.caption(
-        f"{len(songs)} songs · {len(albums)} albums · {len(playlists)} playlists\n\n"
-        f"Runtime: **{sys_info['device'].upper()}**"
+    st.markdown("<div class='vm-side-label'>Your music</div>", unsafe_allow_html=True)
+    dot = "#22c55e" if models_ok else "#f59e0b"
+    st.markdown(
+        f"<div class='vm-side-stats'>{len(songs)} songs · {len(albums)} albums · {len(playlists)} playlists<br>"
+        f"<span class='vm-dot' style='background:{dot}'></span>{html.escape(str(sys_info.get('device', '')).upper())}"
+        f"{' · ready' if models_ok else ' · models missing'}</div>",
+        unsafe_allow_html=True,
     )
 
 
 # ── Create ────────────────────────────────────────────────────────────────────
+def _add_style_tag() -> None:
+    tag = st.session_state.get("style_pick")
+    if tag:
+        cur = st.session_state.get("create_style", "").strip().rstrip(",")
+        if tag.lower() not in cur.lower():
+            st.session_state["create_style"] = f"{cur}, {tag}" if cur else tag
+    st.session_state["style_pick"] = None
+
+
 if st.session_state["nav"] == "Create":
-    st.header("Create")
-    left, right = st.columns([1.2, 1.0], gap="large")
+    _page_header("Create", "Describe a sound, write some lyrics, and generate a full song on your Mac.")
+    left, right = st.columns([1.25, 1.0], gap="large")
 
     with left:
-        title = st.text_input("Title", key="create_title")
-        instrumental = st.checkbox("Instrumental", key="create_instrumental")
-        style = st.text_area("Style", key="create_style", height=85)
-        lyrics = "" if instrumental else st.text_area("Lyrics", key="create_lyrics", height=210)
+        with st.container(border=True):
+            title = st.text_input("Song title", key="create_title", placeholder="Give it a name")
+            style = st.text_area(
+                "Style of music",
+                key="create_style",
+                height=90,
+                placeholder="e.g. dreamy indie pop, airy female vocals, 95 BPM",
+            )
+            st.pills("Add a style", STYLE_SUGGESTIONS, key="style_pick", on_change=_add_style_tag, label_visibility="collapsed")
+            instrumental = st.toggle("Instrumental (no vocals)", key="create_instrumental")
+            if instrumental:
+                lyrics = ""
+            else:
+                lyrics = st.text_area(
+                    "Lyrics",
+                    key="create_lyrics",
+                    height=240,
+                    placeholder="[Verse]\n…\n\n[Chorus]\n…",
+                    help="Use [Verse], [Chorus], [Bridge], [Outro] tags to shape the song.",
+                )
 
-        with st.expander("Options", expanded=False):
+        with st.expander("Advanced options", icon=":material/tune:"):
             c1, c2, c3 = st.columns(3)
             cot = c1.selectbox(
                 "CoT Mode",
@@ -462,83 +647,49 @@ if st.session_state["nav"] == "Create":
                 index=["full", "melody", "off"].index(st.session_state["create_cot"]),
             )
             st.session_state["create_cot"] = cot
-            use_random_seed = c2.checkbox("Random Seed", key="create_random_seed")
+            use_random_seed = c2.toggle("Random seed", key="create_random_seed")
             seed_val = c3.number_input("Seed", min_value=0, max_value=2**31 - 1, key="create_seed", disabled=use_random_seed)
 
             c4, c5, c6 = st.columns(3)
             cfg_scale = c4.slider("CFG Scale", min_value=1.0, max_value=3.0, step=0.05, key="create_cfg")
-            max_tokens = c5.number_input(
-                "Max Tokens (0 = auto)",
-                min_value=0,
-                max_value=16000,
-                step=500,
-                key="create_max_tokens",
-            )
-            ode_steps = c6.selectbox("ODE Steps", [32, 16, 8], key="create_ode_steps")
+            max_tokens = c5.number_input("Max tokens (0 = auto)", min_value=0, max_value=16000, step=500, key="create_max_tokens")
+            ode_steps = c6.selectbox("ODE steps", [32, 16, 8], key="create_ode_steps")
 
             if is_mlx:
-                precision = st.selectbox("MLX Precision", ["8bit", "bf16", "4bit"], key="create_precision")
+                precision = st.selectbox("MLX precision", ["8bit", "bf16", "4bit"], key="create_precision")
                 low_vram = False
                 device_choice = "auto"
             else:
                 precision = "bf16"
-                low_vram = st.checkbox("Low-VRAM Mode", key="create_low_vram")
+                low_vram = st.toggle("Low-VRAM mode", key="create_low_vram")
                 device_choice = st.selectbox("Device", ["auto", "cuda", "mps", "xpu", "cpu"], key="create_device")
 
-            abc_override = st.text_area("ABC Score (optional)", key="create_abc", height=120)
+            abc_override = st.session_state.get("create_abc", "")
+            if abc_override:
+                st.caption("Remix mode: reusing the original melody score (ABC).")
+                if st.button("Clear remix melody", icon=":material/close:"):
+                    st.session_state["pending_create_abc"] = ""
+                    st.rerun()
 
     with right:
-        b1, b2 = st.columns(2)
-        gen_clicked = b1.button("Generate", type="primary", use_container_width=True)
-        plan_clicked = b2.button("Plan Score", use_container_width=True)
-
-        if plan_clicked:
-            if not models_ok:
-                st.error("Models not ready. Open Setup & System.")
-            else:
-                prog = st.progress(0.0, text="0%")
-                status_box = st.empty()
-
-                def _upd_plan(msg: str, val: float) -> None:
-                    p = min(max(val, 0.0), 1.0)
-                    prog.progress(p, text=f"{int(p * 100)}%")
-                    status_box.markdown(f"**Background:** {msg}")
-
-                actual_seed = random.randint(1, 9999999) if use_random_seed else int(seed_val)
-                try:
-                    plan_res = engine.plan_score(
-                        style=style,
-                        lyrics=lyrics,
-                        cot=cot,
-                        abc=abc_override or None,
-                        seed=actual_seed,
-                        cfg_scale=cfg_scale,
-                        device=device_choice,
-                        low_vram=low_vram,
-                        precision=precision,
-                        ode_steps=ode_steps,
-                        on_stage=_upd_plan,
-                    )
-                    st.session_state["pending_create_abc"] = plan_res["abc"]
-                    st.session_state["pending_plan_notice"] = True
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Plan failed: {exc}")
-
-        if st.session_state.pop("pending_plan_notice", False):
-            st.success("ABC score updated in Options.")
+        gen_clicked = st.button(
+            "Create song",
+            key="generate",
+            type="primary",
+            icon=":material/auto_awesome:",
+            use_container_width=True,
+            disabled=not models_ok,
+        )
+        if not models_ok:
+            st.caption("Models aren't installed yet — open **Setup & System**.")
 
         if gen_clicked:
-            if not models_ok:
-                st.error("Models not ready. Open Setup & System.")
-            else:
-                prog = st.progress(0.0, text="0%")
-                status_box = st.empty()
+            with st.status("Generating your song…", expanded=True) as gen_status:
+                prog = st.progress(0.0, text="Starting…")
 
                 def _upd_gen(msg: str, val: float) -> None:
                     p = min(max(val, 0.0), 1.0)
-                    prog.progress(p, text=f"{int(p * 100)}%")
-                    status_box.markdown(f"**Background:** {msg}")
+                    prog.progress(p, text=f"{int(p * 100)}% · {msg}")
 
                 actual_seed = random.randint(1, 9999999) if use_random_seed else int(seed_val)
                 try:
@@ -568,268 +719,294 @@ if st.session_state["nav"] == "Create":
                         duration_seconds=res["duration_seconds"],
                     )
                     st.session_state["last_generated"] = saved
-                    _trigger_play(saved["id"])
-                    prog.progress(1.0, text="100%")
-                    status_box.markdown("**Background:** Done.")
+                    _trigger_play(saved["id"], [saved["id"]] + all_ids)
+                    prog.progress(1.0, text="Done")
+                    gen_status.update(label="Song ready", state="complete", expanded=False)
+                    st.rerun()
                 except Exception as exc:
+                    gen_status.update(label="Generation failed", state="error")
                     st.error(f"Generation failed: {exc}")
 
-        if st.session_state["last_generated"]:
-            song = st.session_state["last_generated"]
-            st.markdown('<div class="vm-card">', unsafe_allow_html=True)
-            r1, r2 = st.columns([3, 1])
-            r1.subheader(song["title"])
-            r1.caption(_fmt_duration(song["duration_seconds"]))
-            if r2.button("Play", key=f"play_recent_{song['id']}", type="primary", use_container_width=True):
-                _trigger_play(song["id"])
-            _render_collection_picker(song, f"recent_{song['id']}", albums, playlists)
-            with st.expander("Download & Details"):
-                _render_downloads(song, f"recent_{song['id']}")
-                abc_txt = _read_abc(song)
-                if abc_txt:
-                    st.code(abc_txt, language="text")
-            st.markdown("</div>", unsafe_allow_html=True)
+        latest = st.session_state.get("last_generated")
+        if latest and latest.get("id") in song_by_id:
+            latest = song_by_id[latest["id"]]
+            st.write("")
+            _section("Latest creation")
+            with st.container(border=True):
+                lc1, lc2 = st.columns([1, 2.1], gap="medium", vertical_alignment="center")
+                lc1.markdown(_cover_html(latest["id"], latest["title"], 2.6), unsafe_allow_html=True)
+                with lc2:
+                    st.markdown(
+                        f"<div class='vm-title' style='font-size:1.2rem'>{html.escape(latest['title'])}</div>"
+                        f"<div class='vm-hero-meta' style='margin:2px 0 0 0'>{_fmt_duration(latest.get('duration_seconds', 0))} · seed {latest.get('seed', '–')}</div>"
+                        + _chips_html(latest.get("style", ""), 3),
+                        unsafe_allow_html=True,
+                    )
+                    if st.button("Play", key="vmplayall-latest", type="primary", icon=":material/play_arrow:"):
+                        _trigger_play(latest["id"], all_ids)
+
+        recent = [s for s in songs if not latest or s["id"] != latest.get("id")][:6]
+        if recent:
+            st.write("")
+            _section("Recent")
+            for s in recent:
+                _song_row(s, "recent", all_ids, chips=2)
+        elif not latest:
+            st.write("")
+            _empty("No songs yet", "Your creations will show up here.")
 
 
 # ── Library ───────────────────────────────────────────────────────────────────
 elif st.session_state["nav"] == "Library":
-    st.header("Library")
-    f1, f2 = st.columns([3, 1])
-    query = f1.text_input("Search", placeholder="Title, style, or lyrics")
-    only_fav = f2.checkbox("Favorites only", value=False)
+    total = sum(s.get("duration_seconds", 0) for s in songs)
+    _page_header("Library", f"{len(songs)} songs · {_fmt_total(total)}")
 
+    f1, f2, f3 = st.columns([3.2, 1.3, 1.2], vertical_alignment="center")
+    query = f1.text_input("Search", placeholder="Search title, style, or lyrics…", label_visibility="collapsed", icon=":material/search:")
+    view = f2.segmented_control("Filter", ["All", "Favorites"], default="All", key="lib_filter", label_visibility="collapsed")
+    sort_by = f3.selectbox("Sort", ["Newest", "Oldest", "Title", "Longest"], key="lib_sort", label_visibility="collapsed")
+
+    q = query.lower().strip()
     filtered = [
         s
         for s in songs
-        if (not only_fav or s.get("favorite"))
-        and (
-            not query.strip()
-            or query.lower() in s.get("title", "").lower()
-            or query.lower() in s.get("style", "").lower()
-            or query.lower() in s.get("lyrics", "").lower()
-        )
+        if (view != "Favorites" or s.get("favorite"))
+        and (not q or q in s.get("title", "").lower() or q in s.get("style", "").lower() or q in s.get("lyrics", "").lower())
     ]
+    if sort_by == "Oldest":
+        filtered = list(reversed(filtered))
+    elif sort_by == "Title":
+        filtered = sorted(filtered, key=lambda s: s.get("title", "").lower())
+    elif sort_by == "Longest":
+        filtered = sorted(filtered, key=lambda s: -s.get("duration_seconds", 0))
 
+    st.write("")
     if not filtered:
-        st.caption("No tracks yet. Generate one in Create.")
-
+        _empty("Nothing here yet", "Try another search, or create a new song.")
+    order = [s["id"] for s in filtered]
     for song in filtered:
-        st.markdown('<div class="vm-card">', unsafe_allow_html=True)
-        top1, top2, top3, top4, top5 = st.columns([3.5, 0.9, 0.9, 0.9, 0.9])
-        top1.markdown(f"**{song['title']}** · {_fmt_duration(song.get('duration_seconds', 0))}")
-        top1.caption(song.get("style", ""))
-        if top2.button("Play", key=f"lib_play_{song['id']}", use_container_width=True):
-            _trigger_play(song["id"])
-        fav_label = "Unfav" if song.get("favorite") else "Fav"
-        if top3.button(fav_label, key=f"lib_fav_{song['id']}", use_container_width=True):
-            toggle_favorite(song["id"])
-            st.rerun()
-        if top4.button("Remix", key=f"lib_remix_{song['id']}", use_container_width=True):
-            st.session_state["create_title"] = f"{song['title']} (Remix)"
-            st.session_state["create_style"] = song.get("style", "")
-            st.session_state["create_lyrics"] = song.get("lyrics", "")
-            st.session_state["create_cot"] = "melody"
-            st.session_state["create_abc"] = _read_abc(song)
-            st.session_state["nav"] = "Create"
-            st.rerun()
-        if top5.button("Delete", key=f"lib_del_{song['id']}", use_container_width=True):
-            delete_song(song["id"])
-            st.rerun()
-
-        _render_collection_picker(song, f"lib_{song['id']}", albums, playlists)
-        with st.expander("Lyrics, Score & Download"):
-            _render_downloads(song, f"lib_{song['id']}")
-            if song.get("lyrics"):
-                st.text(song["lyrics"])
-            abc_txt = _read_abc(song)
-            if abc_txt:
-                st.code(abc_txt, language="text")
-        st.markdown("</div>", unsafe_allow_html=True)
+        _song_row(song, "lib", order)
 
 
 # ── Albums & Playlists ────────────────────────────────────────────────────────
 elif st.session_state["nav"] == "Albums & Playlists":
-    st.header("Albums & Playlists")
-    tab_albums, tab_playlists = st.tabs(["Albums", "Playlists"])
-    song_by_id = {s["id"]: s for s in songs}
+    _page_header("Albums & Playlists", "Group your songs into collections and play them back to back.")
     song_labels = {s["id"]: f"{s['title']} ({_fmt_duration(s.get('duration_seconds', 0))})" for s in songs}
+    tab_albums, tab_playlists = st.tabs([":material/album: Albums", ":material/queue_music: Playlists"])
+
+    def _collection_view(kind: str, items: list[dict]) -> None:
+        name_key = "title" if kind == "album" else "name"
+        sel_key = f"sel_{kind}_id"
+        col_list, col_detail = st.columns([1.0, 2.6], gap="large")
+
+        with col_list:
+            with st.popover(f"New {kind}", icon=":material/add:", use_container_width=True):
+                if kind == "album":
+                    n_title = st.text_input("Album title", placeholder="e.g. Night Sessions", key="na_title")
+                    n_artist = st.text_input("Artist", value="Vin-Musicator", key="na_artist")
+                    n_genre = st.text_input("Genre / notes", placeholder="Optional", key="na_genre")
+                else:
+                    n_title = st.text_input("Playlist name", placeholder="e.g. Late Night Mix", key="np_name")
+                    n_desc = st.text_input("Description", placeholder="Optional", key="np_desc")
+                if st.button("Create", type="primary", key=f"n_{kind}_btn", use_container_width=True) and n_title.strip():
+                    created = (
+                        create_album(title=n_title, artist=n_artist, genre=n_genre)
+                        if kind == "album"
+                        else create_playlist(n_title, n_desc)
+                    )
+                    st.session_state[sel_key] = created["id"]
+                    st.rerun()
+
+            if not items:
+                st.caption(f"No {kind}s yet.")
+                return
+            sel_id = st.session_state.get(sel_key)
+            if not any(c["id"] == sel_id for c in items):
+                sel_id = items[0]["id"]
+                st.session_state[sel_key] = sel_id
+            st.write("")
+            for c in items:
+                active = c["id"] == sel_id
+                label = f"{c[name_key]}  ·  {len(c.get('song_ids', []))}"
+                if st.button(
+                    label,
+                    key=f"coll-{'on' if active else 'off'}-{kind}-{c['id']}",
+                    icon=":material/album:" if kind == "album" else ":material/queue_music:",
+                    use_container_width=True,
+                ):
+                    st.session_state[sel_key] = c["id"]
+                    st.rerun()
+
+        with col_detail:
+            coll = next((c for c in items if c["id"] == st.session_state.get(sel_key)), None)
+            if not coll:
+                return
+            valid_ids = [sid for sid in coll.get("song_ids", []) if sid in song_by_id]
+            total_sec = sum(song_by_id[sid].get("duration_seconds", 0) for sid in valid_ids)
+            meta = [f"{len(valid_ids)} songs", _fmt_total(total_sec)]
+            if kind == "album":
+                meta.insert(0, coll.get("artist", ""))
+                if coll.get("genre"):
+                    meta.append(coll["genre"])
+            elif coll.get("description"):
+                meta.append(coll["description"])
+
+            h1, h2 = st.columns([1, 2.4], gap="medium", vertical_alignment="bottom")
+            h1.markdown(_cover_html(coll["id"], coll[name_key], 3.6), unsafe_allow_html=True)
+            with h2:
+                st.markdown(
+                    f"<div class='vm-kicker'>{kind}</div>"
+                    f"<div class='vm-hero-title'>{html.escape(coll[name_key])}</div>"
+                    f"<div class='vm-hero-meta'>{html.escape(' · '.join(m for m in meta if m))}</div>",
+                    unsafe_allow_html=True,
+                )
+                with st.container(horizontal=True):
+                    if st.button("Play", key=f"vmplayall-{kind}-{coll['id']}", type="primary", icon=":material/play_arrow:", disabled=not valid_ids):
+                        _trigger_play(valid_ids[0], valid_ids)
+                    if st.button("Shuffle", key=f"shuffle-{kind}-{coll['id']}", icon=":material/shuffle:", disabled=not valid_ids):
+                        shuffled = random.sample(valid_ids, len(valid_ids))
+                        _trigger_play(shuffled[0], shuffled)
+                    with st.popover("Add songs", icon=":material/add:"):
+                        available = [sid for sid in song_labels if sid not in set(valid_ids)]
+                        if not available:
+                            st.caption(f"Every song is already in this {kind}.")
+                        else:
+                            picked = st.multiselect("Songs", options=available, format_func=lambda sid: song_labels[sid], key=f"{kind}_pick_{coll['id']}")
+                            if st.button("Add selected", key=f"{kind}_add_btn_{coll['id']}", type="primary", use_container_width=True) and picked:
+                                for sid in picked:
+                                    (append_song_to_album if kind == "album" else add_song_to_playlist)(coll["id"], sid)
+                                st.rerun()
+                    with st.popover(":material/delete:", help=f"Delete {kind}"):
+                        st.caption(f"Delete '{coll[name_key]}'? Songs stay in your library.")
+                        if st.button("Delete", key=f"del_{kind}_{coll['id']}", type="primary"):
+                            (delete_album if kind == "album" else delete_playlist)(coll["id"])
+                            st.rerun()
+
+            st.write("")
+            if not valid_ids:
+                _empty(f"This {kind} is empty", "Use 'Add songs' to fill it up.")
+            for idx, sid in enumerate(valid_ids, start=1):
+                if _song_row(song_by_id[sid], f"{kind}{coll['id']}", valid_ids, index=idx, removable=True, menu=False, chips=3):
+                    (remove_song_from_album if kind == "album" else remove_song_from_playlist)(coll["id"], sid)
+                    st.rerun()
 
     with tab_albums:
-        with st.form("new_album_form"):
-            c1, c2, c3 = st.columns([2, 1.5, 2])
-            na_title = c1.text_input("New Album Title", placeholder="e.g. Night Sessions")
-            na_artist = c2.text_input("Artist", value="Vin-Musicator")
-            na_genre = c3.text_input("Genre / Notes", placeholder="Optional")
-            if st.form_submit_button("Create Album") and na_title.strip():
-                create_album(title=na_title, artist=na_artist, genre=na_genre)
-                st.rerun()
-
-        if not albums:
-            st.caption("No albums yet.")
-
-        for alb in albums:
-            existing_ids = set(alb.get("song_ids", []))
-            with st.expander(f"{alb['title']} — {alb.get('artist', '')} ({len(existing_ids)} tracks)", expanded=True):
-                if alb.get("genre"):
-                    st.caption(alb["genre"])
-                for idx, sid in enumerate(alb.get("song_ids", []), start=1):
-                    s = song_by_id.get(sid)
-                    if s:
-                        r1, r2, r3 = st.columns([4, 1, 1])
-                        r1.write(f"{idx}. {s['title']} ({_fmt_duration(s['duration_seconds'])})")
-                        if r2.button("Play", key=f"alb_play_{alb['id']}_{sid}", use_container_width=True):
-                            _trigger_play(sid)
-                        if r3.button("Remove", key=f"alb_rm_{alb['id']}_{sid}", use_container_width=True):
-                            remove_song_from_album(alb["id"], sid)
-                            st.rerun()
-
-                available = [sid for sid in song_labels if sid not in existing_ids]
-                if available:
-                    ac1, ac2 = st.columns([3.5, 1])
-                    picked = ac1.multiselect(
-                        "Add songs from Library",
-                        options=available,
-                        format_func=lambda sid: song_labels[sid],
-                        key=f"alb_pick_{alb['id']}",
-                        label_visibility="collapsed",
-                        placeholder="Select songs from Library to add...",
-                    )
-                    if ac2.button("Add Selected", key=f"alb_add_btn_{alb['id']}", use_container_width=True) and picked:
-                        for sid in picked:
-                            append_song_to_album(alb["id"], sid)
-                        st.rerun()
-
-                if st.button("Delete Album", key=f"del_alb_{alb['id']}"):
-                    delete_album(alb["id"])
-                    st.rerun()
-
+        _collection_view("album", albums)
     with tab_playlists:
-        with st.form("new_pl_form"):
-            c1, c2 = st.columns([2, 3])
-            np_name = c1.text_input("New Playlist Name", placeholder="e.g. Late Night Mix")
-            np_desc = c2.text_input("Description", placeholder="Optional")
-            if st.form_submit_button("Create Playlist") and np_name.strip():
-                create_playlist(np_name, np_desc)
-                st.rerun()
-
-        if not playlists:
-            st.caption("No playlists yet.")
-
-        for pl in playlists:
-            existing_ids = set(pl.get("song_ids", []))
-            with st.expander(f"{pl['name']} ({len(existing_ids)} tracks)", expanded=True):
-                if pl.get("description"):
-                    st.caption(pl["description"])
-                for idx, sid in enumerate(pl.get("song_ids", []), start=1):
-                    s = song_by_id.get(sid)
-                    if s:
-                        r1, r2, r3 = st.columns([4, 1, 1])
-                        r1.write(f"{idx}. {s['title']} ({_fmt_duration(s['duration_seconds'])})")
-                        if r2.button("Play", key=f"pl_play_{pl['id']}_{sid}", use_container_width=True):
-                            _trigger_play(sid)
-                        if r3.button("Remove", key=f"pl_rm_{pl['id']}_{sid}", use_container_width=True):
-                            remove_song_from_playlist(pl["id"], sid)
-                            st.rerun()
-
-                available = [sid for sid in song_labels if sid not in existing_ids]
-                if available:
-                    pc1, pc2 = st.columns([3.5, 1])
-                    picked = pc1.multiselect(
-                        "Add songs from Library",
-                        options=available,
-                        format_func=lambda sid: song_labels[sid],
-                        key=f"pl_pick_{pl['id']}",
-                        label_visibility="collapsed",
-                        placeholder="Select songs from Library to add...",
-                    )
-                    if pc2.button("Add Selected", key=f"pl_add_btn_{pl['id']}", use_container_width=True) and picked:
-                        for sid in picked:
-                            add_song_to_playlist(pl["id"], sid)
-                        st.rerun()
-
-                if st.button("Delete Playlist", key=f"del_pl_{pl['id']}"):
-                    delete_playlist(pl["id"])
-                    st.rerun()
+        _collection_view("playlist", playlists)
 
 
 # ── Now Playing ───────────────────────────────────────────────────────────────
 elif st.session_state["nav"] == "Now Playing":
-    st.header("Now Playing")
-    current = get_song(st.session_state["now_playing_id"]) if st.session_state["now_playing_id"] else (songs[0] if songs else None)
+    np_id = st.session_state.get("now_playing_id")
+    current = song_by_id.get(np_id) if np_id else None
+    current = current or (songs[0] if songs else None)
 
     if not current:
-        st.caption("No songs available yet. Generate one in Create.")
+        _page_header("Now Playing", "Nothing playing yet.")
+        _empty("No songs available yet", "Generate one in Create.")
     else:
-        left, right = st.columns([1.3, 1.0], gap="large")
+        st.write("")
+        left, right = st.columns([1.0, 1.45], gap="large")
         with left:
-            st.subheader(current["title"])
-            st.caption(f"{_fmt_duration(current.get('duration_seconds', 0))} · {current.get('style', '')}")
-            st.markdown("#### Lyrics")
-            if current.get("lyrics"):
-                st.markdown(f'<div class="vm-lyrics">{current["lyrics"]}</div>', unsafe_allow_html=True)
-            else:
-                st.caption("Instrumental track.")
-
-            st.divider()
-            _render_collection_picker(current, f"np_{current['id']}", albums, playlists)
-            with st.expander("Download & ABC Score"):
+            st.markdown(_cover_html(current["id"], current["title"], 7.5), unsafe_allow_html=True)
+            st.markdown(
+                f"<div class='vm-kicker' style='margin-top:20px'>Now playing</div>"
+                f"<div class='vm-hero-title'>{html.escape(current['title'])}</div>"
+                f"<div class='vm-hero-meta'>{_fmt_duration(current.get('duration_seconds', 0))} · "
+                f"{_fmt_date(current.get('created_at', ''))} · seed {current.get('seed', '–')}</div>"
+                + _chips_html(current.get("style", ""), 8, wrap=True),
+                unsafe_allow_html=True,
+            )
+            st.write("")
+            with st.container(horizontal=True):
+                if st.button("Play", key="vmplayall-np", type="primary", icon=":material/play_arrow:"):
+                    _trigger_play(current["id"], st.session_state.get("play_order") or all_ids)
+                fav = bool(current.get("favorite"))
+                if st.button("Favorited" if fav else "Favorite", key="np_fav", icon=":material/favorite:" if fav else ":material/favorite_border:"):
+                    toggle_favorite(current["id"])
+                    st.rerun()
+                if st.button("Remix", key="np_remix", icon=":material/auto_awesome:"):
+                    _remix(current)
+                    st.rerun()
+            with st.expander("Add to collection & download", icon=":material/library_add:"):
+                _render_collection_picker(current, f"np_{current['id']}", albums, playlists)
+                _section("Download")
                 _render_downloads(current, f"np_{current['id']}")
-                abc_txt = _read_abc(current)
-                if abc_txt:
-                    st.code(abc_txt, language="text")
 
         with right:
-            st.markdown("#### Up Next")
-            for idx, s in enumerate(songs, start=1):
-                q1, q2 = st.columns([3.5, 1])
-                prefix = "▶ " if s["id"] == current["id"] else f"{idx}. "
-                q1.write(f"{prefix}{s['title']} ({_fmt_duration(s.get('duration_seconds', 0))})")
-                if q2.button("Play", key=f"np_q_{s['id']}", use_container_width=True):
-                    _trigger_play(s["id"])
-                    st.rerun()
+            t_lyrics, t_next = st.tabs([":material/lyrics: Lyrics", ":material/queue_music: Up next"])
+            with t_lyrics:
+                if current.get("lyrics"):
+                    st.markdown(_lyrics_html(current["lyrics"]), unsafe_allow_html=True)
+                else:
+                    _empty("Instrumental", "This track has no lyrics.")
+                if current.get("style"):
+                    with st.expander("Full style prompt"):
+                        st.write(current["style"])
+            with t_next:
+                order = [sid for sid in (st.session_state.get("play_order") or all_ids) if sid in song_by_id]
+                start = order.index(current["id"]) if current["id"] in order else -1
+                upcoming = order[start + 1:] + order[: max(start, 0)]
+                if not upcoming:
+                    st.caption("Nothing else in the queue.")
+                for i, sid in enumerate(upcoming, start=1):
+                    _song_row(song_by_id[sid], "np", order, index=i, chips=2)
 
 
 # ── Setup & System ────────────────────────────────────────────────────────────
 elif st.session_state["nav"] == "Setup & System":
-    st.header("Setup & System")
+    _page_header("Setup & System", "Hardware profile, runtime status, and where your files live.")
 
-    st.subheader("Device Setup")
-    recommended = detect_recommended_profile()
-    active_prof = get_active_profile()
-    profile_ids = list(PROFILES.keys())
-    selected_prof = st.selectbox(
-        "Target Hardware",
-        profile_ids,
-        index=profile_ids.index(active_prof),
-        format_func=lambda pid: f"{PROFILES[pid]['label']}" + (" (Detected)" if pid == recommended else ""),
-    )
-    spec = PROFILES[selected_prof]
-    st.caption(spec["description"])
-    prune_unused = st.checkbox("Remove unused backend packages & model weights", value=True)
+    stats = [
+        ("Status", "Ready" if models_ok else "Models missing"),
+        ("Backend", str(sys_info.get("backend", "–")).upper()),
+        ("Device", str(sys_info.get("device", "–")).upper()),
+        ("Songs", str(len(songs))),
+    ]
+    for col, (label, value) in zip(st.columns(4), stats):
+        col.markdown(
+            f"<div class='vm-stat'><div class='vm-stat-label'>{label}</div><div class='vm-stat-value'>{html.escape(value)}</div></div>",
+            unsafe_allow_html=True,
+        )
+    st.write("")
 
-    if st.button("Apply & Optimize Environment", type="primary"):
-        engine.unload()
-        log_box = st.empty()
-        try:
-            apply_profile(
-                selected_prof,
-                prune_unused_models=prune_unused,
-                on_log=lambda m: log_box.info(m),
-            )
-            st.success("Environment updated. Restart Streamlit if you switched backends.")
-        except Exception as exc:
-            st.error(f"Setup failed: {exc}")
+    with st.container(border=True):
+        _section("Device setup")
+        recommended = detect_recommended_profile()
+        active_prof = get_active_profile()
+        profile_ids = list(PROFILES.keys())
+        selected_prof = st.selectbox(
+            "Target hardware",
+            profile_ids,
+            index=profile_ids.index(active_prof),
+            format_func=lambda pid: f"{PROFILES[pid]['label']}" + (" (Detected)" if pid == recommended else ""),
+        )
+        spec = PROFILES[selected_prof]
+        st.caption(spec["description"])
+        prune_unused = st.toggle("Remove unused backend packages & model weights", value=True)
 
-    st.divider()
-    c1, c2 = st.columns(2)
-    with c1:
-        st.subheader("Runtime")
-        st.json(sys_info)
-        if st.button("Unload Model from Memory"):
+        b1, b2 = st.columns([1.4, 1])
+        if b1.button("Apply & optimize environment", type="primary", icon=":material/bolt:", use_container_width=True):
             engine.unload()
-            st.success("Model unloaded.")
-    with c2:
-        st.subheader("Paths")
+            log_box = st.empty()
+            try:
+                apply_profile(
+                    selected_prof,
+                    prune_unused_models=prune_unused,
+                    on_log=lambda m: log_box.info(m),
+                )
+                st.success("Environment updated. Restart Streamlit if you switched backends.")
+            except Exception as exc:
+                st.error(f"Setup failed: {exc}")
+        if b2.button("Unload model from memory", icon=":material/memory:", use_container_width=True):
+            engine.unload()
+            st.toast("Model unloaded.", icon=":material/check:")
+
+    c1, c2 = st.columns(2)
+    with c1, st.expander("Runtime details", icon=":material/info:"):
+        st.json(sys_info)
+    with c2, st.expander("Paths", icon=":material/folder:"):
         st.code(
             "\n".join(
                 [
@@ -843,5 +1020,5 @@ elif st.session_state["nav"] == "Setup & System":
             language="text",
         )
 
-_mount_bottom_player(songs, audio_port)
+_mount_bottom_player(songs)
 _persist_draft_state()

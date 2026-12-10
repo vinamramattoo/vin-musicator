@@ -1,5 +1,18 @@
 [server]
 fileWatcherType = "none"
 
+[client]
+toolbarMode = "minimal"
+
 [theme]
 base = "dark"
+primaryColor = "#f25b73"
+backgroundColor = "#0b0b0f"
+secondaryBackgroundColor = "#17171d"
+textColor = "#f4f4f5"
+borderColor = "#26262e"
+baseRadius = "10px"
+
+[theme.sidebar]
+backgroundColor = "#0f0f14"
+secondaryBackgroundColor = "#17171d"

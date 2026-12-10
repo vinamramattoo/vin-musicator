@@ -1,24 +1,16 @@
 # Vin-Musicator
 
-Local Streamlit UI for generating songs and organizing them into playlists and albums with YuE2. Everything—the virtual environment, Hugging Face cache, model weights, and generated audio—stays inside this folder.
+Local Streamlit UI for generating music with YuE2 and managing songs, albums, and playlists. The `.venv`, model weights, caches, and outputs all stay inside this directory.
 
-## Features
+## What's in the UI
 
-- **Create**
-  - Generate 48 kHz stereo tracks individually from a style description and lyrics, or switch on **Instrumental** for vocal-free music.
-  - **Plan Score** lets you generate and edit the ABC notation before rendering audio.
-  - Supports `full`, `melody`, and `off` CoT modes, custom seeds, CFG scale, token limits, ODE step count (`32` / `16` / `8`), and `8bit` / `bf16` / `4bit` precision on Apple Silicon MLX.
-  - Add newly generated tracks directly to any album or playlist.
-  - Draft inputs persist automatically across browser reloads.
-- **Library**
-  - Search by title, style, or lyrics and filter by favorites.
-  - Play tracks in the sidebar mini-player, inspect lyrics and ABC scores, remix any track (`cot="melody"`), add to any album or playlist, or export to FLAC, MP3, and WAV.
-- **Albums & Playlists**
-  - Create albums and playlists and add/remove tracks from your Library.
-- **Setup & System**
-  - Select your hardware profile (**Apple Silicon MLX**, **NVIDIA CUDA**, **Intel XPU**, or **CPU / x86_64**) to install only the optimized packages and weights for your machine and remove unused ones.
+- **Create**: Generate songs from a style prompt and lyrics (or toggle Instrumental). Shows the last generated track with direct Add to Album / Playlist and FLAC/MP3/WAV export.
+- **Library**: Searchable compact tracklist with favorites, remixing, lyrics, downloads, and album/playlist assignment.
+- **Albums & Playlists**: Create albums or playlists and add tracks from your library.
+- **Now Playing**: Persistent bottom player bar (keeps playing across page switches with auto-next) plus a full lyrics and queue view.
+- **Setup & System**: Pick your hardware profile (Apple Silicon MLX, NVIDIA CUDA, Intel XPU, or CPU) to install only the dependencies and weights needed for your machine.
 
-## Setup & Run
+## Run
 
 ```bash
 ./run_studio.sh
