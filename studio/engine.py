@@ -1,8 +1,11 @@
 """Unified YuE2 inference engine supporting Apple Silicon MLX and PyTorch backends."""
 from __future__ import annotations
 
+import dataclasses
 import gc
 import importlib.util
+import json
+import os
 import shutil
 import subprocess
 import time
@@ -46,6 +49,77 @@ def models_present() -> dict[str, bool]:
         and (YUE2_MODEL_DIR / "qwen.tiktoken").is_file(),
         "yue2_vae": (YUE2_VAE_DIR / "config.json").is_file(),
     }
+
+
+def available_precisions() -> list[str]:
+    """AR precisions whose converted weight files are actually on disk (MLX)."""
+    files = {"8bit": "ar-8bit.safetensors", "bf16": "ar-bf16.safetensors", "4bit": "ar-4bit.safetensors"}
+    return [p for p, f in files.items() if (MLX_YUE2_MODEL_DIR / f).is_file()] or ["8bit"]
+
+
+QUALITY_PRESETS = {
+    # label: (ode_steps, description)
+    "Studio": (32, "Full 32-step acoustic solve - best detail, slowest"),
+    "Balanced": (16, "16 steps - about 2x faster audio synthesis"),
+    "Fast draft": (8, "8 steps - about 4x faster, for quick ideas"),
+}
+
+
+def quality_label(ode_steps: int | None) -> str:
+    for label, (steps, _desc) in QUALITY_PRESETS.items():
+        if steps == ode_steps:
+            return label
+    return f"{ode_steps} steps"
+
+
+STUDIO_STEPS = QUALITY_PRESETS["Studio"][0]
+
+
+def song_ode_steps(song: dict) -> int:
+    """Acoustic solver steps a song's current audio was rendered with."""
+    if isinstance(song.get("ode_steps"), int):
+        return song["ode_steps"]
+    out = Path(song.get("output_dir", ""))
+    for name, path in (("render", out / "render.json"), ("config", out / "config.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        steps = data.get("ode_steps") if name == "render" else data.get("generation", {}).get("ode_steps")
+        if isinstance(steps, int):
+            return steps
+    return STUDIO_STEPS
+
+
+def _song_timing(out: Path) -> dict:
+    for name in ("render.json", "result.json"):
+        try:
+            timing = json.loads((out / name).read_text(encoding="utf-8")).get("timing") or {}
+        except (OSError, ValueError):
+            continue
+        if timing.get("nar_seconds"):
+            return timing
+    return {}
+
+
+def estimate_render_seconds(song: dict, ode_steps: int = STUDIO_STEPS) -> float:
+    """Rough wall-clock estimate for re-rendering a song's audio at ``ode_steps``.
+
+    Uses the song's own measured synthesis speed when available, otherwise a
+    model fitted on an M4 MacBook Air (16.5 s per evaluation at 5,700 frames,
+    attention makes cost grow ~1.3x with length).
+    """
+    out = Path(song.get("output_dir", ""))
+    timing = _song_timing(out)
+    old_steps = timing.get("ode_steps") or song_ode_steps(song)
+    if timing.get("nar_seconds") and old_steps:
+        per_step = timing["nar_seconds"] / old_steps
+        vae = timing.get("vae_seconds", 30.0)
+    else:
+        frames = max(float(song.get("duration_seconds", 180.0)) * 25.0, 1.0)
+        per_step = 33.0 * (frames / 5702.0) ** 1.3
+        vae = 30.0 * frames / 5702.0
+    return per_step * ode_steps + vae + 30.0
 
 
 def active_backend() -> str:
@@ -127,8 +201,11 @@ class StudioEngine:
         ode_steps: int = 32,
     ):
         backend = active_backend()
-        key = (backend, device, low_vram, float(memory_budget_gib), precision, int(ode_steps))
+        if backend == "mlx" and precision not in available_precisions():
+            precision = available_precisions()[0]
+        key = (backend, device, low_vram, float(memory_budget_gib), precision)
         if self._pipe is not None and self._pipe_key == key:
+            self._set_ode_steps(ode_steps)
             return self._pipe
 
         self.unload()
@@ -147,6 +224,10 @@ class StudioEngine:
 
             from lyra import GenerationConfig, YuE2Pipeline
             import lyra.measure as _lyra_measure
+
+            from . import mlx_fast
+
+            mlx_fast.install()
 
             if not getattr(_lyra_measure.GPUExecution, "_vm_16gb_patched", False):
                 def _lenient_check_sample(self_guard, sample):
@@ -192,13 +273,19 @@ class StudioEngine:
             local_files_only=True,
             cache_dir=str(HF_CACHE_DIR),
             device=device,
-            low_vram=low_vram,
+            offload_ar=bool(low_vram),
             memory_budget_gib=memory_budget_gib,
             generation_config=GenerationConfig(ode_steps=int(ode_steps)),
             progress=False,
         )
         self._pipe_key = key
         return self._pipe
+
+    def _set_ode_steps(self, ode_steps: int) -> None:
+        """Change the acoustic solver step count without reloading any weights."""
+        cfg = self._pipe.generation_config
+        if cfg.ode_steps != int(ode_steps):
+            self._pipe.generation_config = dataclasses.replace(cfg, ode_steps=int(ode_steps))
 
     def unload(self) -> None:
         if self._pipe is not None:
@@ -209,6 +296,29 @@ class StudioEngine:
             self._pipe = None
             self._pipe_key = None
         release_memory()
+
+    def render_song(
+        self,
+        output_dir: str | Path,
+        *,
+        ode_steps: int = STUDIO_STEPS,
+        precision: str = "8bit",
+        device: str = "auto",
+        low_vram: bool = False,
+        memory_budget_gib: float = 12.0,
+        on_stage: Callable[[str, float], None] | None = None,
+    ) -> dict[str, Any]:
+        """Re-synthesize a saved song's audio at a new quality, reusing its composition.
+
+        The ABC score, semantic tokens, seed and noise are read from the song's
+        artifact folder, so melody, vocals and arrangement are unchanged; only
+        the acoustic flow-matching step count differs. The previous audio is
+        kept once as ``audio-draft.flac`` for comparison.
+        """
+        return _render_song_impl(
+            self, output_dir, ode_steps=ode_steps, precision=precision, device=device,
+            low_vram=low_vram, memory_budget_gib=memory_budget_gib, on_stage=on_stage,
+        )
 
     def plan_score(
         self,
@@ -366,8 +476,14 @@ class StudioEngine:
             elapsed = int(time.perf_counter() - t0)
             ratio = (completed / total) if total else 0.0
             if stage == "nar":
+                now = time.perf_counter()
+                nar_t0 = token_state.setdefault("nar_t0", now)
+                eta = ""
+                if completed and now > nar_t0:
+                    remaining = (now - nar_t0) / completed * (total - completed)
+                    eta = f" · ~{int(remaining // 60)}m {int(remaining % 60):02d}s left"
                 on_stage(
-                    f"[Stage 3/4] Synthesizing acoustics: step {completed}/{total} ({elapsed}s)",
+                    f"[Stage 3/4] Synthesizing acoustics: step {completed}/{total}{eta} ({elapsed}s)",
                     0.65 + 0.23 * ratio,
                 )
             elif stage == "vae":
@@ -384,6 +500,11 @@ class StudioEngine:
                 import mlx.core as mx
                 from lyra.pipeline import SongResult, initial_noise
                 from yue2.storage import identity
+
+                from . import mlx_fast
+
+                def _on_progress_nar(completed: int, total: int) -> None:
+                    _on_progress("nar", completed, total)
 
                 req_kwargs = {}
                 if seed is not None:
@@ -411,13 +532,30 @@ class StudioEngine:
                 mx.clear_cache()
 
                 if on_stage:
-                    on_stage(f"[Stage 3/4] Synthesizing acoustics ({int(time.perf_counter() - t0)}s)...", 0.68)
+                    on_stage(f"[Stage 3/4] Loading acoustic model ({int(time.perf_counter() - t0)}s)...", 0.66)
                 noise = initial_noise(len(semantic.tokens), request.seed)
                 nar_start = time.perf_counter()
-                latents = pipe.synthesize(semantic, noise=noise)
+                nar_model = pipe._load_model(for_nar=True)
+                if on_stage:
+                    on_stage(f"[Stage 3/4] Preparing acoustic conditioning ({int(time.perf_counter() - t0)}s)...", 0.67)
+                token_state["nar_t0"] = time.perf_counter()
+                latents = mlx_fast.synthesize(
+                    nar_model,
+                    semantic.plan.prefix,
+                    semantic.tokens,
+                    request.seed,
+                    steps=pipe.generation_config.ode_steps,
+                    context=pipe.generation_config.context,
+                    cancelled=pipe._guarded_cancelled(None),
+                    on_progress=_on_progress_nar,
+                    noise=noise,
+                    query_chunk_size=pipe.query_chunk_size,
+                )
+                del nar_model
                 nar_seconds = time.perf_counter() - nar_start
 
-                # Free BF16 conditioning + NAR before loading VAE (~7.2 GB saved)
+                # mlx_fast.synthesize gutted the shared BF16 AR (only its final norm
+                # survived), so drop both references; lyra reloads them next song.
                 pipe._nar = None
                 pipe._bf16_ar = None
                 mx.synchronize()
@@ -428,6 +566,7 @@ class StudioEngine:
                 vae_start = time.perf_counter()
                 audio = pipe.decode(latents)
                 timing = {
+                    "ode_steps": pipe.generation_config.ode_steps,
                     "abc": plan.timing,
                     "semantic": semantic.timing,
                     "nar_seconds": nar_seconds,
@@ -463,6 +602,126 @@ class StudioEngine:
             "timing": song.timing,
             "seed": song.semantic.plan.request.seed,
         }
+
+
+def _render_song_impl(engine: "StudioEngine", output_dir, *, ode_steps, precision, device, low_vram,
+                      memory_budget_gib, on_stage) -> dict[str, Any]:
+    import numpy as np
+    import soundfile as sf
+
+    out = Path(output_dir)
+    request = json.loads((out / "request.json").read_text(encoding="utf-8"))
+    plan_data = json.loads((out / "plan.json").read_text(encoding="utf-8"))
+    tokens = [int(t) for t in np.load(out / "semantic.npy").tolist()]
+    prefix = [int(t) for t in plan_data["prefix"]]
+    seed = int(request["seed"])
+    previous_steps = song_ode_steps({"output_dir": str(out)})
+    backend = active_backend()
+    t0 = time.perf_counter()
+
+    def stage(msg: str, frac: float) -> None:
+        if on_stage:
+            on_stage(msg, frac)
+
+    stage("Loading the acoustic model…", 0.03)
+    pipe = engine.get_pipeline(
+        device=device, low_vram=low_vram, memory_budget_gib=memory_budget_gib,
+        precision=precision, ode_steps=ode_steps,
+    )
+    nar_t0 = {"t": None}
+
+    def on_progress(completed: int, total: int) -> None:
+        now = time.perf_counter()
+        eta = ""
+        if completed and nar_t0["t"]:
+            remaining = (now - nar_t0["t"]) / completed * (total - completed)
+            eta = f" · about {int(remaining // 60)}m {int(remaining % 60):02d}s left"
+        stage(f"Adding detail: step {completed} of {total}{eta}", 0.08 + 0.82 * completed / max(total, 1))
+
+    try:
+        if backend == "mlx":
+            import mlx.core as mx
+            from lyra.pipeline import initial_noise
+
+            from . import mlx_fast
+
+            noise_file = out / "noise.npy"
+            noise = np.load(noise_file) if noise_file.is_file() else initial_noise(len(tokens), seed)
+            if noise.shape != (len(tokens), 64):
+                noise = initial_noise(len(tokens), seed)
+            pipe._ar = None
+            mx.synchronize()
+            mx.clear_cache()
+            nar_model = pipe._load_model(for_nar=True)
+            stage("Preparing the song's conditioning…", 0.07)
+            nar_t0["t"] = time.perf_counter()
+            nar_start = time.perf_counter()
+            latents = mlx_fast.synthesize(
+                nar_model, prefix, tokens, seed,
+                steps=ode_steps, context=pipe.generation_config.context,
+                cancelled=pipe._guarded_cancelled(None), on_progress=on_progress,
+                noise=noise, query_chunk_size=pipe.query_chunk_size,
+            )
+            del nar_model
+            pipe._nar = None
+            pipe._bf16_ar = None
+            mx.synchronize()
+            mx.clear_cache()
+        else:
+            from yue2.pipeline import SemanticResult, SymbolicPlan
+
+            req = pipe._request(
+                request["style"], request["lyrics"], cot=request.get("cot", "full"),
+                abc=request.get("abc"), seed=seed, cfg_scale=float(request.get("cfg_scale", 1.0)),
+            )
+            plan = SymbolicPlan(req, plan_data.get("abc"), list(plan_data.get("abc_ids") or []), prefix)
+            stage(f"Adding detail with {ode_steps} steps…", 0.10)
+            nar_start = time.perf_counter()
+            latents = pipe.synthesize(SemanticResult(plan, tokens, {}, False))
+        nar_seconds = time.perf_counter() - nar_start
+
+        stage("Decoding 48 kHz stereo audio…", 0.92)
+        vae_start = time.perf_counter()
+        audio = np.clip(pipe.decode(latents), -1, 1).astype(np.float32)
+        vae_seconds = time.perf_counter() - vae_start
+    except BaseException:
+        engine.unload()
+        raise
+
+    stage("Saving the new version…", 0.98)
+    audio_file = out / "audio.flac"
+    draft_audio = out / "audio-draft.flac"
+    if not draft_audio.exists() and audio_file.exists():
+        shutil.copy2(audio_file, draft_audio)
+        draft_latent = out / "latent.npy"
+        if draft_latent.exists():
+            shutil.copy2(draft_latent, out / "latent-draft.npy")
+    tmp = out / "audio.rendering.flac"
+    sf.write(tmp, audio, 48000, subtype="PCM_24")
+    os.replace(tmp, audio_file)
+    np.save(out / "latent.npy", np.asarray(latents, dtype=np.float32))
+    for ext in ("mp3", "wav"):
+        stale = out / f"audio.{ext}"
+        if stale.exists():
+            stale.unlink()
+    timing = {
+        "ode_steps": int(ode_steps),
+        "nar_seconds": nar_seconds,
+        "vae_seconds": vae_seconds,
+        "e2e_seconds": time.perf_counter() - t0,
+    }
+    (out / "render.json").write_text(
+        json.dumps(
+            {"ode_steps": int(ode_steps), "previous_ode_steps": previous_steps,
+             "draft_audio": draft_audio.name if draft_audio.exists() else None,
+             "rendered_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "timing": timing},
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    release_memory()
+    stage("Done", 1.0)
+    return {"audio_path": str(audio_file), "ode_steps": int(ode_steps), "timing": timing}
 
 
 def convert_audio_on_demand(flac_path: str | Path, target_ext: str) -> Path | None:

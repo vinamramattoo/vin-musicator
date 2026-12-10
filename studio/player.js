@@ -289,6 +289,19 @@
   };
   doc.addEventListener('keydown', win.__vmKeyHandler);
 
+  // Only one thing plays at a time: a page audio element (e.g. the draft/studio
+  // comparison) pauses the bar, and the bar pauses any page audio.
+  win.__vmMediaHandler && doc.removeEventListener('play', win.__vmMediaHandler, true);
+  win.__vmMediaHandler = (e) => {
+    const el = e.target;
+    if (!el || !el.tagName || el.tagName.toLowerCase() !== 'audio') return;
+    if (el !== audio && !audio.paused) audio.pause();
+  };
+  doc.addEventListener('play', win.__vmMediaHandler, true);
+  audio.addEventListener('play', () => {
+    doc.querySelectorAll('audio').forEach((other) => { if (!other.paused) other.pause(); });
+  });
+
   audio.onplay = setPlayIcon;
   audio.onpause = setPlayIcon;
   audio.ontimeupdate = () => {
