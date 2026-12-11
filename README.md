@@ -16,9 +16,20 @@ Local Streamlit UI for generating music with YuE2 and managing songs, albums, an
 ./run_studio.sh
 ```
 
+## Draft and Studio
+
+Pick a **Mode** on the Create page:
+
+| Mode | 3:48 song on a 16 GB M4 MacBook Air |
+|---|---|
+| Draft | ~8 min |
+| Studio | ~22 min |
+
+A draft can be upgraded later with **Upgrade to Studio** (song ⋯ menu, Latest creation card, or Now Playing). It keeps the same composition and only redoes the audio, ~17 min. The draft is kept for comparison. Library has a **Drafts** filter.
+
 ## Queue
 
-**Create song** adds the song to a queue instead of blocking the app. Songs are made one at a time in a separate worker process (`studio/worker.py`).
+**Create song** and **Upgrade to Studio** add to a queue instead of blocking the app. Tasks run one at a time in a separate worker process (`studio/worker.py`).
 
 - **Queue** page: the running song with progress and **Cancel**, waiting songs with reorder and remove, and finished songs with **Play** or **Retry**.
 - The Create page shows an **In progress** list, and other pages show a live status card in the sidebar. A message pops up when each song is ready.

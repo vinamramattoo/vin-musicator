@@ -177,6 +177,17 @@
     cover.textContent = (track.title || '♪').trim().charAt(0).toUpperCase();
   };
 
+  // Tell the app which song the bar moved to (Next / Previous / auto-next), so
+  // Now Playing follows it. Uses a hidden text field; Enter commits it.
+  const reportNowPlaying = (id) => {
+    const input = doc.querySelector('input[aria-label="vm-np-sync"]');
+    if (!input) return;
+    const setter = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value').set;
+    setter.call(input, id + '|' + Date.now());
+    input.dispatchEvent(new win.Event('input', { bubbles: true }));
+    input.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+  };
+
   const playTrack = (id, autoPlay) => {
     const track = findTrack(id) || state.queue[0];
     if (!track) return;
@@ -188,6 +199,10 @@
       $('vm-seek').value = 0;
       showTrack(track);
       updateLive();
+      if (track.id !== state.appRequested) {
+        state.appRequested = track.id;
+        reportNowPlaying(track.id);
+      }
     }
     if (autoPlay) safePlay();
   };
@@ -215,6 +230,7 @@
     const id = m[1];
     if (!findTrack(id)) return;
     state.skipNonce = true;  // the rerun this click triggers must not re-toggle playback
+    state.appRequested = id;  // the app already knows about this one
     if (state.currentId === id && !audio.paused) {
       audio.pause();
     } else {
@@ -289,6 +305,29 @@
   };
   doc.addEventListener('keydown', win.__vmKeyHandler);
 
+  // Streamlit only saves a text field when it loses focus. Save the Create form
+  // shortly after typing stops, and before the page is reloaded or closed.
+  const FORM_FIELDS = ['Song title', 'Style of music', 'Lyrics'];
+  const isFormField = (t) => t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT') &&
+    FORM_FIELDS.includes(t.getAttribute('aria-label'));
+  const commitField = (t) => {
+    if (doc.activeElement !== t) return;
+    const a = t.selectionStart, b = t.selectionEnd;
+    t.blur();
+    t.focus({ preventScroll: true });
+    try { t.setSelectionRange(a, b); } catch (err) { /* not a text field */ }
+  };
+  win.__vmInputHandler && doc.removeEventListener('input', win.__vmInputHandler, true);
+  win.__vmInputHandler = (e) => {
+    if (!isFormField(e.target)) return;
+    clearTimeout(win.__vmCommitTimer);
+    win.__vmCommitTimer = setTimeout(() => commitField(e.target), 1200);
+  };
+  doc.addEventListener('input', win.__vmInputHandler, true);
+  win.__vmUnloadHandler && win.removeEventListener('pagehide', win.__vmUnloadHandler);
+  win.__vmUnloadHandler = () => { if (isFormField(doc.activeElement)) doc.activeElement.blur(); };
+  win.addEventListener('pagehide', win.__vmUnloadHandler);
+
   // Only one thing plays at a time: a page audio element (e.g. the draft/studio
   // comparison) pauses the bar, and the bar pauses any page audio.
   win.__vmMediaHandler && doc.removeEventListener('play', win.__vmMediaHandler, true);
@@ -325,6 +364,7 @@
   // ── Called by every Streamlit rerun with the latest library state ─────────
   const update = (data) => {
     state.queue = data.queue || [];
+    state.appRequested = data.requestedId;
     state.order = data.order || [];
     // Track metadata (title/style) may have changed; refresh the bar.
     const cur = state.currentId && findTrack(state.currentId);

@@ -4,7 +4,7 @@ Jobs live in ``library/jobs.json``; every change happens under an exclusive file
 lock so the app (enqueue, reorder, cancel) and the worker (claim, progress,
 finish) never overwrite each other. Queued jobs run in list order.
 
-Job fields: id, kind ("create"), title, style, song_id, params,
+Job fields: id, kind ("create" | "upgrade"), title, style, song_id, params,
 status ("queued" | "running" | "cancelling" | "done" | "failed" | "cancelled"),
 progress (0..1), message, estimate_seconds, created_at, started_at,
 finished_at, error, result_song_id.
@@ -63,8 +63,8 @@ ACTIVE = ("running", "cancelling")
 FINISHED = ("done", "failed", "cancelled")
 HISTORY_LIMIT = 30
 
-# Fallback whole-song estimate (seconds) for a ~3:45 song on a 16 GB M4 MacBook Air.
-_DEFAULT_CREATE_SECONDS = 22 * 60
+# Fallback whole-song estimates (seconds) for a ~3:45 song on a 16 GB M4 MacBook Air.
+_DEFAULT_CREATE_SECONDS = {32: 22 * 60, 8: 8 * 60}
 
 
 def _now() -> str:
@@ -109,27 +109,26 @@ def _find(jobs: list[dict[str, Any]], job_id: str) -> dict[str, Any] | None:
 
 # ── Estimates ────────────────────────────────────────────────────────────────
 
-def estimate_create_seconds(history: list[dict[str, Any]] | None = None) -> float:
-    """Typical time for a new song, from this machine's recent runs if any."""
+def estimate_create_seconds(ode_steps: int, history: list[dict[str, Any]] | None = None) -> float:
+    """Typical time for a new song at ``ode_steps``, from this machine's past runs if any."""
     history = _read() if history is None else history
     took = [
         j["took_seconds"]
         for j in history
         if j.get("kind") == "create" and j.get("status") == "done"
-        and j.get("took_seconds")
-        and j.get("params", {}).get("ode_steps", 32) >= 32  # ignore runs from the old draft mode
+        and j.get("params", {}).get("ode_steps") == ode_steps and j.get("took_seconds")
     ]
     if took:
         took = sorted(took[-5:])
         return float(took[len(took) // 2])
-    return float(_DEFAULT_CREATE_SECONDS)
+    return float(_DEFAULT_CREATE_SECONDS.get(ode_steps, 22 * 60 * ode_steps / 32))
 
 
 def remaining_seconds(job: dict[str, Any], history: list[dict[str, Any]] | None = None) -> float:
     est = float(job.get("estimate_seconds") or 0)
     if job.get("kind") == "create" and history is not None:
         # Re-estimate from songs this machine has finished since the job was queued.
-        est = estimate_create_seconds(history)
+        est = estimate_create_seconds(int(job.get("params", {}).get("ode_steps", 32)), history)
     if job.get("status") in ACTIVE and job.get("started_at_ts"):
         return max(est - (time.time() - job["started_at_ts"]), 0.0)
     return est
@@ -158,6 +157,14 @@ def enqueue(kind: str, *, title: str, style: str = "", params: dict[str, Any], s
         position = sum(1 for j in jobs if j.get("status") in ("queued",) + ACTIVE)
     ensure_worker()
     return job, position
+
+
+def active_upgrade_ids(jobs: list[dict[str, Any]] | None = None) -> set[str]:
+    jobs = _read() if jobs is None else jobs
+    return {
+        j["song_id"] for j in jobs
+        if j.get("kind") == "upgrade" and j.get("song_id") and j.get("status") in ("queued",) + ACTIVE
+    }
 
 
 def move(job_id: str, delta: int) -> None:
