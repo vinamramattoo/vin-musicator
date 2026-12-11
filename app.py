@@ -20,18 +20,12 @@ from streamlit import runtime
 
 from studio.config import HF_CACHE_DIR, OUTPUTS_DIR, PROJECT_DIR
 from studio.engine import (
-    QUALITY_PRESETS,
-    STUDIO_STEPS,
     StudioEngine,
     available_precisions,
     convert_audio_on_demand,
-    estimate_render_seconds,
     get_system_info,
-    quality_label,
-    song_ode_steps,
 )
 from studio.library import (
-    add_song,
     add_song_to_playlist,
     append_song_to_album,
     create_album,
@@ -48,7 +42,6 @@ from studio.library import (
     remove_song_from_playlist,
     save_draft_state,
     toggle_favorite,
-    update_song,
 )
 from studio.setup import PROFILES, apply_profile, detect_recommended_profile, get_active_profile
 
@@ -170,12 +163,6 @@ BASE_CSS = """
   .vm-empty b { color: #e4e4e7; display: block; font-size: 1.05rem; margin-bottom: 4px; }
   [class*="st-key-coll-"] button { justify-content: flex-start !important; min-height: 46px; }
   [class*="st-key-coll-off-"] button { background: transparent !important; border-color: rgba(255,255,255,0.07) !important; }
-  .vm-badge {
-    display: inline-block; margin-left: 8px; vertical-align: 2px; font-size: 10.5px; font-weight: 700;
-    letter-spacing: 0.04em; text-transform: uppercase; padding: 1px 7px; border-radius: 999px;
-    color: #fbbf24; background: rgba(251,191,36,0.12); border: 1px solid rgba(251,191,36,0.28);
-  }
-  .vm-badge.busy { color: #fda4af; background: rgba(242,91,115,0.12); border-color: rgba(242,91,115,0.35); }
   .vm-qnum { color: #71717a; font-weight: 700; font-size: 0.95rem; text-align: center; }
   .vm-qmeta { color: #a1a1aa; font-size: 0.82rem; margin-top: 2px; }
   .vm-qstatus { font-size: 0.78rem; font-weight: 700; letter-spacing: 0.03em; }
@@ -183,10 +170,6 @@ BASE_CSS = """
   .vm-side-job { font-weight: 600; font-size: 0.9rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .st-key-side-queue, .st-key-create-queue { background: rgba(242,91,115,0.04); }
   .st-key-q-running { border: 1px solid rgba(242,91,115,0.35) !important; background: rgba(242,91,115,0.05); }
-  .vm-badge.studio { color: #a7f3d0; background: rgba(52,211,153,0.10); border-color: rgba(52,211,153,0.28); }
-  .vm-callout-title { font-weight: 700; font-size: 1rem; margin-bottom: 2px; }
-  .vm-callout-body { color: #a1a1aa; font-size: 0.88rem; line-height: 1.5; }
-  .st-key-upgrade-panel { border: 1px solid rgba(242,91,115,0.35) !important; background: rgba(242,91,115,0.05); }
   .vm-stat { background: rgba(255,255,255,0.03); border: 1px solid rgba(255,255,255,0.07); border-radius: 14px; padding: 14px 16px; }
   .vm-stat-label { font-size: 0.75rem; color: #8b8b96; text-transform: uppercase; letter-spacing: 0.08em; }
   .vm-stat-value { font-size: 1.3rem; font-weight: 700; margin-top: 4px; }
@@ -232,7 +215,6 @@ PERSISTED_KEYS = (
     "create_low_vram",
     "create_device",
     "create_precision",
-    "create_ode_steps",
 )
 
 
@@ -255,7 +237,6 @@ def _init_state() -> None:
         "create_low_vram": False,
         "create_device": "auto",
         "create_precision": "8bit",
-        "create_ode_steps": 32,
         "last_generated": None,
     }
     saved = load_draft_state()
@@ -370,9 +351,10 @@ def _lyrics_html(lyrics: str) -> str:
     return "<div class='vm-lyrics'>" + "\n".join(out) + "</div>"
 
 
-def _page_header(title: str, subtitle: str) -> None:
+def _page_header(title: str, subtitle: str = "") -> None:
+    sub = f"<p>{html.escape(subtitle)}</p>" if subtitle else ""
     st.markdown(
-        f"<div class='vm-page-head'><h1>{html.escape(title)}</h1><p>{html.escape(subtitle)}</p></div>",
+        f"<div class='vm-page-head'><h1>{html.escape(title)}</h1>{sub}</div>",
         unsafe_allow_html=True,
     )
 
@@ -390,89 +372,14 @@ def _fmt_eta(seconds: float) -> str:
     return f"about {minutes} min" if minutes < 60 else f"about {minutes // 60} h {minutes % 60} min"
 
 
-def _is_draft(song: dict) -> bool:
-    return song_ode_steps(song) < STUDIO_STEPS
-
-
-def _quality_badge(song: dict, *, show_studio: bool = False) -> str:
-    queued = UPGRADE_STATE.get(song.get("id"))
-    if queued:
-        return f"<span class='vm-badge busy'>{'Upgrading' if queued in jobq.ACTIVE else 'Upgrade queued'}</span>"
-    steps = song_ode_steps(song)
-    if steps < STUDIO_STEPS:
-        return f"<span class='vm-badge'>{html.escape(quality_label(steps))}</span>"
-    if show_studio:
-        return "<span class='vm-badge studio'>Studio</span>"
-    return ""
-
-
 def _flash(message: str, icon: str = ":material/check_circle:") -> None:
     st.session_state.setdefault("flash", []).append((message, icon))
 
 
 def _queued_message(title: str, position: int) -> str:
     if position <= 1:
-        return f"“{title}” is starting now. Track it in Queue."
-    return f"“{title}” added to the queue · #{position} in line"
-
-
-def _request_upgrade(song_id: str) -> None:
-    song = song_by_id.get(song_id)
-    if not song or song_id in jobq.active_upgrade_ids():
-        return
-    _, position = jobq.enqueue(
-        "upgrade",
-        title=song["title"],
-        style=song.get("style", ""),
-        song_id=song_id,
-        params={
-            "ode_steps": STUDIO_STEPS,
-            "precision": st.session_state.get("create_precision", "8bit"),
-            "device": st.session_state.get("create_device", "auto"),
-            "low_vram": bool(st.session_state.get("create_low_vram", False)),
-        },
-        estimate_seconds=estimate_render_seconds(song, STUDIO_STEPS),
-    )
-    _flash(_queued_message(song["title"], position), ":material/queue_music:")
-
-
-def _upgrade_button(song: dict, key: str, *, primary: bool = True, label: str = "Upgrade to Studio quality",
-                    full_width: bool = True) -> None:
-    state = UPGRADE_STATE.get(song["id"])
-    if state:
-        st.button(
-            "Upgrading now…" if state in jobq.ACTIVE else "Upgrade queued",
-            key=key,
-            icon=":material/hourglass_top:",
-            disabled=True,
-            help="Follow its progress on the Queue page.",
-            use_container_width=full_width,
-        )
-        return
-    st.button(
-        label,
-        key=key,
-        type="primary" if primary else "secondary",
-        icon=":material/high_quality:",
-        on_click=_request_upgrade,
-        args=(song["id"],),
-        help="Adds a re-render with the full 32-step solver to the queue. Melody, vocals and arrangement stay the same.",
-        use_container_width=full_width,
-    )
-
-
-def _upgrade_callout(song: dict, key: str) -> None:
-    """Explains what an upgrade does, with its time estimate and the action."""
-    eta = _fmt_eta(estimate_render_seconds(song, STUDIO_STEPS))
-    with st.container(border=True):
-        st.markdown(
-            f"<div class='vm-callout-title'>This is a {html.escape(quality_label(song_ode_steps(song)))} version</div>"
-            f"<div class='vm-callout-body'>Upgrade to <b>Studio quality</b> for richer, cleaner sound. "
-            f"It's the same song: melody, vocals and arrangement stay exactly as they are. "
-            f"Takes {eta}; the draft is kept so you can compare.</div>",
-            unsafe_allow_html=True,
-        )
-        _upgrade_button(song, key)
+        return f"Creating “{title}”"
+    return f"“{title}” queued · #{position}"
 
 
 def _cover_tile_css(songs: list[dict]) -> str:
@@ -564,12 +471,9 @@ def _song_menu(song: dict, ctx: str) -> None:
     sid = song["id"]
     st.markdown(f"**{html.escape(song['title'])}**")
     st.caption(
-        f"{_fmt_duration(song.get('duration_seconds', 0))} · {quality_label(song_ode_steps(song))} quality · "
+        f"{_fmt_duration(song.get('duration_seconds', 0))} · "
         f"seed {song.get('seed', '–')} · {_fmt_date(song.get('created_at', ''))}"
     )
-    if _is_draft(song):
-        _upgrade_button(song, f"{ctx}_upg_{sid}")
-        st.caption(f"Same song, richer detail · {_fmt_eta(estimate_render_seconds(song, STUDIO_STEPS))}")
     _section("Add to")
     _render_collection_picker(song, f"{ctx}_{sid}", albums, playlists)
     _section("Download")
@@ -615,7 +519,7 @@ def _song_row(
         if c_cover.button(":material/play_arrow:", key=f"vmplay-{sid}-{ctx}"):
             _trigger_play(sid, order)
         c_info.markdown(
-            f"<div class='vm-title'>{html.escape(song['title'])}{_quality_badge(song)}</div>"
+            f"<div class='vm-title'>{html.escape(song['title'])}</div>"
             + _chips_html(song.get("style", ""), chips),
             unsafe_allow_html=True,
         )
@@ -708,11 +612,6 @@ is_mlx = sys_info.get("backend") == "mlx"
 
 jobq.ensure_worker()  # resumes a queue left waiting, and clears tasks from a crashed worker
 queue_jobs = jobq.list_jobs()
-UPGRADE_STATE = {
-    j["song_id"]: j["status"]
-    for j in queue_jobs
-    if j.get("kind") == "upgrade" and j.get("song_id") and j.get("status") in ("queued",) + jobq.ACTIVE
-}
 QUEUE_BUSY = any(j.get("status") in ("queued",) + jobq.ACTIVE for j in queue_jobs)
 if "seen_finished" not in st.session_state:
     st.session_state["seen_finished"] = {j["id"] for j in queue_jobs if j.get("status") in jobq.FINISHED}
@@ -741,19 +640,11 @@ def _watch_completions(jobs_now: list[dict]) -> None:
         return
     st.session_state["seen_finished"] = set(finished)
     for job in new:
-        if job["status"] == "done" and job["kind"] == "create":
-            _flash(f"“{job['title']}” is ready. Find it in Library.", ":material/music_note:")
-        elif job["status"] == "done":
-            _flash(f"“{job['title']}” is now Studio quality.", ":material/high_quality:")
+        if job["status"] == "done":
+            _flash(f"“{job['title']}” is ready", ":material/music_note:")
         elif job["status"] == "failed":
             _flash(f"“{job['title']}” failed: {job.get('error', 'unknown error')}", ":material/error:")
     st.rerun(scope="app")
-
-
-def _job_kind_label(job: dict) -> str:
-    if job.get("kind") == "upgrade":
-        return "Upgrade to Studio"
-    return f"New song · {quality_label(int(job.get('params', {}).get('ode_steps', STUDIO_STEPS)))}"
 
 
 def _job_cover_seed(job: dict) -> str:
@@ -785,9 +676,8 @@ def _sidebar_queue_status() -> None:
     with st.container(border=True, key="side-queue"):
         if active:
             job = active[0]
-            verb = "Upgrading" if job["kind"] == "upgrade" else "Creating"
             st.markdown(
-                f"<div class='vm-kicker'>{verb}</div><div class='vm-side-job'>{html.escape(job['title'])}</div>",
+                f"<div class='vm-kicker'>Creating</div><div class='vm-side-job'>{html.escape(job['title'])}</div>",
                 unsafe_allow_html=True,
             )
             with st.container(key=f"side-prog-{job['id']}"):
@@ -821,7 +711,7 @@ def _create_queue_panel() -> None:
                     pos = waiting.index(job) + 1
                     st.markdown(
                         f"<div class='vm-title'>{html.escape(job['title'])}</div>"
-                        f"<div class='vm-qmeta'>{_job_kind_label(job)} · waiting, #{pos} in line</div>",
+                        f"<div class='vm-qmeta'>#{pos} in queue</div>",
                         unsafe_allow_html=True,
                     )
         more = len(active) + len(waiting) - 4
@@ -840,11 +730,7 @@ def _queue_page() -> None:
     _watch_completions(jobs_now)
     active, waiting, finished = _split_jobs(jobs_now)
     if not (active or waiting or finished):
-        _empty(
-            "Your queue is empty",
-            "Create a song or upgrade a draft and it lines up here. Tasks run one at a time in the background, "
-            "so you can keep creating while you wait.",
-        )
+        _empty("Queue is empty", "")
         return
 
     # Now running
@@ -856,10 +742,9 @@ def _queue_page() -> None:
             c1.markdown(_cover_html(_job_cover_seed(job), job["title"], 1.5), unsafe_allow_html=True)
             left = jobq.remaining_seconds(job, jobs_now)
             c2.markdown(
-                f"<div class='vm-kicker'>{_job_kind_label(job)}</div>"
                 f"<div class='vm-title' style='font-size:1.15rem;margin:2px 0'>{html.escape(job['title'])}</div>"
                 f"<div class='vm-qmeta'>Started {_fmt_when(job.get('started_at', ''))}"
-                + (f" · {_fmt_eta(left)} left (estimate)" if left > 30 else "")
+                + (f" · {_fmt_eta(left)} left" if left > 30 else "")
                 + "</div>",
                 unsafe_allow_html=True,
             )
@@ -869,12 +754,11 @@ def _queue_page() -> None:
                 c3.button(
                     "Cancel", key=f"q_cancel_{job['id']}", icon=":material/close:",
                     on_click=jobq.cancel, args=(job["id"],), use_container_width=True,
-                    help="Stops after the current step. Nothing is saved, and a draft being upgraded stays as it was.",
                 )
             with st.container(key=f"q-prog-{job['id']}"):
                 st.progress(float(job.get("progress", 0.0)), text=_short_message(job.get("message", "")))
     else:
-        st.caption("Nothing is running right now.")
+        st.caption("Nothing running")
 
     # Up next
     st.write("")
@@ -883,7 +767,7 @@ def _queue_page() -> None:
         h1, h2 = st.columns([4, 1.4], vertical_alignment="center")
         h1.markdown(
             f"<div class='vm-section'>Up next · {len(waiting)}</div>"
-            f"<div class='vm-qmeta'>All done in {_fmt_eta(wait_total)} (estimate)</div>",
+            f"<div class='vm-qmeta'>All done in {_fmt_eta(wait_total)}</div>",
             unsafe_allow_html=True,
         )
         if len(waiting) > 1:
@@ -898,8 +782,7 @@ def _queue_page() -> None:
                 est = jobq.remaining_seconds(job, jobs_now)
                 c2.markdown(
                     f"<div class='vm-title'>{html.escape(job['title'])}</div>"
-                    f"<div class='vm-qmeta'>{_job_kind_label(job)} · takes {_fmt_eta(est)}"
-                    f" · starts in {_fmt_eta(ahead) if ahead > 30 else 'a moment'}</div>",
+                    f"<div class='vm-qmeta'>Starts in {_fmt_eta(ahead) if ahead > 30 else 'a moment'}</div>",
                     unsafe_allow_html=True,
                 )
                 ahead += est
@@ -913,8 +796,6 @@ def _queue_page() -> None:
                               disabled=i == last, on_click=jobq.move, args=(job["id"], 1))
                     st.button(":material/close:", key=f"q_rm_{job['id']}", help="Remove from the queue",
                               on_click=jobq.cancel, args=(job["id"],))
-    elif active:
-        st.caption("Nothing else is waiting. New songs and upgrades you start will line up here.")
 
     # History
     if finished:
@@ -929,7 +810,7 @@ def _queue_page() -> None:
                 c1, c2, c3 = st.columns([0.75, 5.6, 2.2], vertical_alignment="center")
                 c1.markdown(_cover_html(_job_cover_seed(job), job["title"], 1.1), unsafe_allow_html=True)
                 took = job.get("took_seconds")
-                meta = f"{_job_kind_label(job)} · {_fmt_when(job.get('finished_at', ''))}"
+                meta = _fmt_when(job.get("finished_at", ""))
                 if took and job["status"] == "done":
                     meta += f" · took {max(1, round(took / 60))} min"
                 c2.markdown(
@@ -1002,7 +883,7 @@ for _msg, _icon in st.session_state.pop("flash", []):
     st.toast(_msg, icon=_icon)
 
 if st.session_state["nav"] == "Create":
-    _page_header("Create", "Describe a sound, write some lyrics, and generate a full song on your Mac.")
+    _page_header("Create")
     left, right = st.columns([1.25, 1.0], gap="large")
 
     with left:
@@ -1047,10 +928,9 @@ if st.session_state["nav"] == "Create":
                 if st.session_state.get("create_precision") not in precisions:
                     st.session_state["create_precision"] = precisions[0]
                 precision = st.selectbox(
-                    "AR precision",
+                    "Precision",
                     precisions,
                     key="create_precision",
-                    help="8bit is fastest for composing; bf16 is the unquantized reference.",
                 )
                 low_vram = False
                 device_choice = "auto"
@@ -1061,32 +941,12 @@ if st.session_state["nav"] == "Create":
 
             abc_override = st.session_state.get("create_abc", "")
             if abc_override:
-                st.caption("Remix mode: reusing the original melody score (ABC).")
+                st.caption("Remix: reusing the original melody.")
                 if st.button("Clear remix melody", icon=":material/close:"):
                     st.session_state["pending_create_abc"] = ""
                     st.rerun()
 
     with right:
-        quality = {steps: (label, desc) for label, (steps, desc) in QUALITY_PRESETS.items()}
-        if st.session_state.get("create_ode_steps") not in quality:
-            st.session_state["create_ode_steps"] = 32
-        ode_steps = st.segmented_control(
-            "Quality",
-            list(quality),
-            format_func=lambda n: quality[n][0],
-            key="create_ode_steps",
-            required=True,
-            width="stretch",
-        )
-        st.caption(
-            quality[ode_steps][1]
-            + (
-                "  \n:material/lightbulb: Tip: try ideas as Fast drafts, then upgrade the keepers to Studio "
-                "from the song's ⋯ menu. The upgrade keeps the exact same song."
-                if ode_steps < STUDIO_STEPS
-                else ""
-            )
-        )
         gen_clicked = st.button(
             "Create song",
             key="generate",
@@ -1098,8 +958,6 @@ if st.session_state["nav"] == "Create":
         if not models_ok:
             st.caption("Models aren't installed yet — open **Setup & System**.")
 
-        else:
-            st.caption(":material/schedule: Runs in the background, so you can keep creating while it works.")
 
         if gen_clicked:
             actual_seed = random.randint(1, 9999999) if use_random_seed else int(seed_val)
@@ -1115,14 +973,13 @@ if st.session_state["nav"] == "Create":
                 "device": device_choice,
                 "low_vram": bool(low_vram),
                 "precision": precision,
-                "ode_steps": int(ode_steps),
             }
             _, position = jobq.enqueue(
                 "create",
                 title=title,
                 style=style,
                 params=params,
-                estimate_seconds=jobq.estimate_create_seconds(int(ode_steps), queue_jobs),
+                estimate_seconds=jobq.estimate_create_seconds(queue_jobs),
             )
             _flash(_queued_message(title.strip() or "Untitled Track", position), ":material/queue_music:")
             st.rerun()
@@ -1138,8 +995,7 @@ if st.session_state["nav"] == "Create":
                 lc1.markdown(_cover_html(latest["id"], latest["title"], 2.6), unsafe_allow_html=True)
                 with lc2:
                     st.markdown(
-                        f"<div class='vm-title' style='font-size:1.2rem'>{html.escape(latest['title'])}"
-                        f"{_quality_badge(latest)}</div>"
+                        f"<div class='vm-title' style='font-size:1.2rem'>{html.escape(latest['title'])}</div>"
                         f"<div class='vm-hero-meta' style='margin:2px 0 0 0'>{_fmt_duration(latest.get('duration_seconds', 0))} · seed {latest.get('seed', '–')}</div>"
                         + _chips_html(latest.get("style", ""), 3),
                         unsafe_allow_html=True,
@@ -1147,9 +1003,6 @@ if st.session_state["nav"] == "Create":
                     with st.container(horizontal=True):
                         if st.button("Play", key="vmplayall-latest", type="primary", icon=":material/play_arrow:"):
                             _trigger_play(latest["id"], all_ids)
-                        if _is_draft(latest):
-                            _upgrade_button(latest, "latest_upgrade", primary=False, label="Upgrade to Studio",
-                                            full_width=False)
 
         recent = [s for s in songs if not latest or s["id"] != latest.get("id")][:6]
         if recent:
@@ -1166,7 +1019,6 @@ if st.session_state["nav"] == "Create":
 elif st.session_state["nav"] == "Queue":
     _page_header(
         "Queue",
-        "Songs and upgrades are made one at a time in the background. Reorder or cancel anything that hasn't started.",
     )
     _live(_queue_page)()
 
@@ -1177,7 +1029,7 @@ elif st.session_state["nav"] == "Library":
 
     f1, f2, f3 = st.columns([3.2, 1.3, 1.2], vertical_alignment="center")
     query = f1.text_input("Search", placeholder="Search title, style, or lyrics…", label_visibility="collapsed", icon=":material/search:")
-    view = f2.segmented_control("Filter", ["All", "Favorites", "Drafts"], default="All", key="lib_filter", label_visibility="collapsed")
+    view = f2.segmented_control("Filter", ["All", "Favorites"], default="All", key="lib_filter", label_visibility="collapsed")
     sort_by = f3.selectbox("Sort", ["Newest", "Oldest", "Title", "Longest"], key="lib_sort", label_visibility="collapsed")
 
     q = query.lower().strip()
@@ -1185,7 +1037,6 @@ elif st.session_state["nav"] == "Library":
         s
         for s in songs
         if (view != "Favorites" or s.get("favorite"))
-        and (view != "Drafts" or _is_draft(s))
         and (not q or q in s.get("title", "").lower() or q in s.get("style", "").lower() or q in s.get("lyrics", "").lower())
     ]
     if sort_by == "Oldest":
@@ -1205,7 +1056,7 @@ elif st.session_state["nav"] == "Library":
 
 # ── Albums & Playlists ────────────────────────────────────────────────────────
 elif st.session_state["nav"] == "Albums & Playlists":
-    _page_header("Albums & Playlists", "Group your songs into collections and play them back to back.")
+    _page_header("Albums & Playlists")
     song_labels = {s["id"]: f"{s['title']} ({_fmt_duration(s.get('duration_seconds', 0))})" for s in songs}
     tab_albums, tab_playlists = st.tabs([":material/album: Albums", ":material/queue_music: Playlists"])
 
@@ -1319,14 +1170,14 @@ elif st.session_state["nav"] == "Now Playing":
 
     if not current:
         _page_header("Now Playing", "Nothing playing yet.")
-        _empty("No songs available yet", "Generate one in Create.")
+        _empty("No songs yet", "")
     else:
         st.write("")
         left, right = st.columns([1.0, 1.45], gap="large")
         with left:
             st.markdown(_cover_html(current["id"], current["title"], 7.5), unsafe_allow_html=True)
             st.markdown(
-                f"<div class='vm-kicker' style='margin-top:20px'>Now playing{_quality_badge(current, show_studio=True)}</div>"
+                f"<div class='vm-kicker' style='margin-top:20px'>Now playing</div>"
                 f"<div class='vm-hero-title'>{html.escape(current['title'])}</div>"
                 f"<div class='vm-hero-meta'>{_fmt_duration(current.get('duration_seconds', 0))} · "
                 f"{_fmt_date(current.get('created_at', ''))} · seed {current.get('seed', '–')}</div>"
@@ -1344,17 +1195,6 @@ elif st.session_state["nav"] == "Now Playing":
                 if st.button("Remix", key="np_remix", icon=":material/auto_awesome:"):
                     _remix(current)
                     st.rerun()
-            if _is_draft(current):
-                _upgrade_callout(current, "np_upgrade")
-            else:
-                draft_file = Path(current.get("output_dir", "")) / "audio-draft.flac"
-                if draft_file.is_file():
-                    with st.expander("Compare with the draft", icon=":material/compare_arrows:"):
-                        st.caption("Same composition, two renders. Listen for clarity in vocals, cymbals and reverb tails.")
-                        st.markdown("**Studio** · 32 steps")
-                        st.audio(current["audio_path"], format="audio/flac")
-                        st.markdown("**Draft**")
-                        st.audio(str(draft_file), format="audio/flac")
             with st.expander("Add to collection & download", icon=":material/library_add:"):
                 _render_collection_picker(current, f"np_{current['id']}", albums, playlists)
                 _section("Download")
@@ -1382,7 +1222,7 @@ elif st.session_state["nav"] == "Now Playing":
 
 # ── Setup & System ────────────────────────────────────────────────────────────
 elif st.session_state["nav"] == "Setup & System":
-    _page_header("Setup & System", "Hardware profile, runtime status, and where your files live.")
+    _page_header("Setup & System")
 
     stats = [
         ("Status", "Ready" if models_ok else "Models missing"),

@@ -1,4 +1,4 @@
-"""Background worker: runs queued song creations and Studio upgrades one at a time.
+"""Background worker: runs queued song creations one at a time.
 
 Started on demand by the app (``python -m studio.worker``) in its own process,
 so the UI never blocks and the models' memory is fully returned to the system
@@ -11,7 +11,7 @@ import traceback
 
 from . import config  # noqa: F401  (sets cache/env paths before model imports)
 from . import jobs
-from .library import add_song, get_song, update_song
+from .library import add_song
 
 IDLE_EXIT_SECONDS = 20
 REPORT_EVERY_SECONDS = 1.0
@@ -51,16 +51,7 @@ def run_job(engine, job: dict) -> None:
                 audio_path=res["audio_path"],
                 output_dir=res["output_dir"],
                 duration_seconds=res["duration_seconds"],
-                ode_steps=int(params.get("ode_steps", 32)),
             )
-            jobs.finish(job["id"], "done", song_id=song["id"])
-        elif job["kind"] == "upgrade":
-            song = get_song(job.get("song_id") or "")
-            if not song:
-                jobs.finish(job["id"], "failed", error="This song was deleted before its upgrade started.")
-                return
-            res = engine.render_song(song["output_dir"], on_stage=on_stage, **params)
-            update_song(song["id"], ode_steps=res["ode_steps"])
             jobs.finish(job["id"], "done", song_id=song["id"])
         else:
             jobs.finish(job["id"], "failed", error=f"Unknown task type: {job['kind']}")

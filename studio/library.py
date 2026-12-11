@@ -85,7 +85,6 @@ def add_song(
     album_id: str | None = None,
     track_number: int | None = None,
     favorite: bool = False,
-    ode_steps: int | None = None,
 ) -> dict[str, Any]:
     songs = _load_json(SONGS_FILE, [])
     entry = {
@@ -103,23 +102,9 @@ def add_song(
         "favorite": favorite,
         "created_at": now_iso(),
     }
-    if ode_steps is not None:
-        entry["ode_steps"] = int(ode_steps)
     songs.append(entry)
     _save_json(SONGS_FILE, songs)
     return entry
-
-
-def update_song(song_id: str, **fields: Any) -> dict[str, Any] | None:
-    songs = _load_json(SONGS_FILE, [])
-    updated = None
-    for song in songs:
-        if song.get("id") == song_id:
-            song.update(fields)
-            updated = song
-            break
-    _save_json(SONGS_FILE, songs)
-    return updated
 
 
 def toggle_favorite(song_id: str) -> bool:
