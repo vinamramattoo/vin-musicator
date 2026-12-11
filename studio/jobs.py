@@ -4,7 +4,7 @@ Jobs live in ``library/jobs.json``; every change happens under an exclusive file
 lock so the app (enqueue, reorder, cancel) and the worker (claim, progress,
 finish) never overwrite each other. Queued jobs run in list order.
 
-Job fields: id, kind ("create" | "upgrade"), title, style, song_id, params,
+Job fields: id, kind ("create" | "upgrade" | "lyrics"), title, style, song_id, params,
 status ("queued" | "running" | "cancelling" | "done" | "failed" | "cancelled"),
 progress (0..1), message, estimate_seconds, created_at, started_at,
 finished_at, error, result_song_id.
@@ -137,8 +137,9 @@ def remaining_seconds(job: dict[str, Any], history: list[dict[str, Any]] | None 
 # ── App side ─────────────────────────────────────────────────────────────────
 
 def enqueue(kind: str, *, title: str, style: str = "", params: dict[str, Any], song_id: str | None = None,
-            estimate_seconds: float = 0.0) -> tuple[dict[str, Any], int]:
-    """Adds a job to the end of the queue; returns it and its 1-based place in line."""
+            estimate_seconds: float = 0.0, front: bool = False) -> tuple[dict[str, Any], int]:
+    """Adds a job to the end of the queue (or ahead of every waiting job with
+    ``front``); returns it and its 1-based place in line."""
     job = {
         "id": uuid.uuid4().hex[:8],
         "kind": kind,
@@ -153,10 +154,20 @@ def enqueue(kind: str, *, title: str, style: str = "", params: dict[str, Any], s
         "created_at": _now(),
     }
     with _locked() as jobs:
-        jobs.append(job)
-        position = sum(1 for j in jobs if j.get("status") in ("queued",) + ACTIVE)
+        first_waiting = next((i for i, j in enumerate(jobs) if j.get("status") == "queued"), len(jobs))
+        jobs.insert(first_waiting if front else len(jobs), job)
+        position = sum(1 for j in jobs[: jobs.index(job) + 1] if j.get("status") in ("queued",) + ACTIVE)
     ensure_worker()
     return job, position
+
+
+def active_song_jobs(kind: str, jobs: list[dict[str, Any]] | None = None) -> dict[str, str]:
+    """song_id -> status for waiting or running jobs of ``kind``."""
+    jobs = _read() if jobs is None else jobs
+    return {
+        j["song_id"]: j["status"] for j in jobs
+        if j.get("kind") == kind and j.get("song_id") and j.get("status") in ("queued",) + ACTIVE
+    }
 
 
 def active_upgrade_ids(jobs: list[dict[str, Any]] | None = None) -> set[str]:

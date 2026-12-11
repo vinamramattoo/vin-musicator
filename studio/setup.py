@@ -30,6 +30,10 @@ PROFILES: dict[str, dict[str, Any]] = {
         "install_packages": [
             "mlx==0.32.2",
             "mlx-lm==0.31.3",
+            # lyric timing (mlx-whisper itself is installed without its torch dependency)
+            "numba==0.68.1",
+            "scipy==1.18.1",
+            "more-itertools==11.2.1",
             "transformers==5.10.4",
             "safetensors==0.7.0",
             "tiktoken==0.12.0",
@@ -207,6 +211,13 @@ def apply_profile(
         subprocess.run(["git", "clone", spec["repo_url"], str(repo_path)], check=True)
 
     if profile_id == "apple_silicon":
+        log("Installing lyric timing (mlx-whisper)...")
+        subprocess.run(
+            [uv_bin, "pip", "install", "--python", py_exe, "--no-deps", "mlx-whisper==0.4.3"],
+            env=env,
+            check=True,
+            capture_output=True,
+        )
         log("Installing mlx-yue runtime...")
         subprocess.run(
             [uv_bin, "pip", "install", "--python", py_exe, "--no-deps", str(repo_path)],

@@ -1,4 +1,4 @@
-"""Background worker: runs queued song creations and Studio upgrades one at a time.
+"""Background worker: runs queued song creations, Studio upgrades and lyric syncs one at a time.
 
 Started on demand by the app (``python -m studio.worker``) in its own process,
 so the UI never blocks and the models' memory is fully returned to the system
@@ -14,6 +14,7 @@ from . import jobs
 from .library import add_song, get_song, update_song
 
 IDLE_EXIT_SECONDS = 20
+LYRICS_SYNC_SECONDS = 45.0
 REPORT_EVERY_SECONDS = 1.0
 
 
@@ -35,6 +36,18 @@ def _progress_reporter(job_id: str):
     return on_stage
 
 
+def _queue_lyrics_sync(song: dict) -> None:
+    """Times the new song's lyrics next, ahead of other waiting tasks (it takes under a minute)."""
+    try:
+        from .lyrics_align import can_sync
+
+        if can_sync(song):
+            jobs.enqueue("lyrics", title=song.get("title", ""), style=song.get("style", ""), params={},
+                         song_id=song["id"], estimate_seconds=LYRICS_SYNC_SECONDS, front=True)
+    except Exception:
+        traceback.print_exc()  # a missing sync never fails the song
+
+
 def run_job(engine, job: dict) -> None:
     params = dict(job.get("params") or {})
     on_stage = _progress_reporter(job["id"])
@@ -54,6 +67,7 @@ def run_job(engine, job: dict) -> None:
                 ode_steps=int(params.get("ode_steps", 32)),
             )
             jobs.finish(job["id"], "done", song_id=song["id"])
+            _queue_lyrics_sync(song)
         elif job["kind"] == "upgrade":
             song = get_song(job.get("song_id") or "")
             if not song:
@@ -61,6 +75,18 @@ def run_job(engine, job: dict) -> None:
                 return
             res = engine.render_song(song["output_dir"], on_stage=on_stage, **params)
             update_song(song["id"], ode_steps=res["ode_steps"])
+            jobs.finish(job["id"], "done", song_id=song["id"])
+        elif job["kind"] == "lyrics":
+            song = get_song(job.get("song_id") or "")
+            if not song:
+                jobs.finish(job["id"], "failed", error="This song was deleted before its lyrics were synced.")
+                return
+            from .lyrics_align import sync_song, unload_model
+
+            try:
+                sync_song(song, on_stage=on_stage)
+            finally:
+                unload_model()
             jobs.finish(job["id"], "done", song_id=song["id"])
         else:
             jobs.finish(job["id"], "failed", error=f"Unknown task type: {job['kind']}")

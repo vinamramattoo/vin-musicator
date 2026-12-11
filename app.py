@@ -48,6 +48,7 @@ from studio.library import (
     save_draft_state,
     toggle_favorite,
 )
+from studio.lyrics_align import can_sync, load_timing
 from studio.setup import PROFILES, apply_profile, detect_recommended_profile, get_active_profile
 
 st.set_page_config(page_title="Vin-Musicator", page_icon="🎵", layout="wide")
@@ -159,8 +160,11 @@ BASE_CSS = """
   .vm-lyrics {
     white-space: pre-wrap; line-height: 1.8; font-size: 1.18rem; font-weight: 600; color: #ffffff;
     background: rgba(255,255,255,0.025); border: 1px solid rgba(255,255,255,0.07);
-    border-radius: 14px; padding: 1.3rem 1.5rem; max-height: 560px; overflow-y: auto;
+    border-radius: 14px; padding: 1.3rem 1.5rem; max-height: 560px; overflow-y: auto; position: relative;
   }
+  .vm-lyrics .vm-ly { transition: color 0.25s ease, text-shadow 0.25s ease; }
+  .vm-lyrics.vm-live { color: rgba(255,255,255,0.45); }
+  .vm-lyrics.vm-live .vm-ly.vm-on { color: #ffffff; text-shadow: 0 0 18px rgba(255,255,255,0.35); }
   .st-key-np-sync { display: none !important; }
   .vm-lyrics .vm-tag { color: ACCENT; font-size: 0.72rem; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; }
   .vm-empty {
@@ -373,15 +377,22 @@ def _chips_html(style: str, limit: int = 4, wrap: bool = False) -> str:
     ) + "</div>"
 
 
-def _lyrics_html(lyrics: str) -> str:
+def _lyrics_html(lyrics: str, timing: dict | None = None, song_id: str = "") -> str:
+    """Lyrics block; with usable timing each sung line carries its start/end so
+    the player can light up the line being sung."""
+    times = {t["line"]: t for t in timing["lines"]} if timing and timing.get("ok") else {}
     out = []
-    for line in lyrics.splitlines():
+    for i, line in enumerate(lyrics.splitlines()):
         s = line.strip()
         if s.startswith("[") and s.endswith("]"):
             out.append(f"<span class='vm-tag'>{html.escape(s[1:-1])}</span>")
+        elif i in times:
+            t = times[i]
+            out.append(f"<span class='vm-ly' data-s='{t['start']}' data-e='{t['end']}'>{html.escape(line)}</span>")
         else:
             out.append(html.escape(line))
-    return "<div class='vm-lyrics'>" + "\n".join(out) + "</div>"
+    cls, attrs = ("vm-lyrics vm-timed", f" data-song='{html.escape(song_id)}'") if times else ("vm-lyrics", "")
+    return f"<div class='{cls}'{attrs}>" + "\n".join(out) + "</div>"
 
 
 def _page_header(title: str, subtitle: str = "") -> None:
@@ -636,7 +647,7 @@ def _song_row(
 
 
 # ── Bottom player ─────────────────────────────────────────────────────────────
-_PLAYER_VERSION = 12
+_PLAYER_VERSION = 13
 _PLAYER_JS_PATH = Path(__file__).parent / "studio" / "player.js"
 
 
@@ -721,6 +732,7 @@ UPGRADE_STATE = {
     for j in queue_jobs
     if j.get("kind") == "upgrade" and j.get("song_id") and j.get("status") in ("queued",) + jobq.ACTIVE
 }
+LYRICS_STATE = jobq.active_song_jobs("lyrics", queue_jobs)
 QUEUE_BUSY = any(j.get("status") in ("queued",) + jobq.ACTIVE for j in queue_jobs)
 if "seen_finished" not in st.session_state:
     st.session_state["seen_finished"] = {j["id"] for j in queue_jobs if j.get("status") in jobq.FINISHED}
@@ -749,7 +761,9 @@ def _watch_completions(jobs_now: list[dict]) -> None:
         return
     st.session_state["seen_finished"] = set(finished)
     for job in new:
-        if job["status"] == "done" and job["kind"] == "upgrade":
+        if job["status"] == "done" and job["kind"] == "lyrics":
+            _flash(f"Lyrics synced · “{job['title']}”", ":material/lyrics:")
+        elif job["status"] == "done" and job["kind"] == "upgrade":
             _flash(f"“{job['title']}” upgraded to Studio", ":material/high_quality:")
         elif job["status"] == "done":
             _flash(f"“{job['title']}” is ready", ":material/music_note:")
@@ -761,6 +775,8 @@ def _watch_completions(jobs_now: list[dict]) -> None:
 def _job_kind_label(job: dict) -> str:
     if job.get("kind") == "upgrade":
         return "Upgrade"
+    if job.get("kind") == "lyrics":
+        return "Lyrics sync"
     return quality_label(int(job.get("params", {}).get("ode_steps", STUDIO_STEPS)))
 
 
@@ -799,7 +815,7 @@ def _sidebar_queue_status() -> None:
         if active:
             job = active[0]
             st.markdown(
-                f"<div class='vm-kicker'>{'Upgrading' if job['kind'] == 'upgrade' else 'Creating'}</div>"
+                f"<div class='vm-kicker'>{ {'upgrade': 'Upgrading', 'lyrics': 'Syncing lyrics'}.get(job['kind'], 'Creating') }</div>"
                 f"<div class='vm-side-job'>{html.escape(job['title'])}</div>",
                 unsafe_allow_html=True,
             )
@@ -1354,7 +1370,17 @@ elif st.session_state["nav"] == "Now Playing":
             t_lyrics, t_next = st.tabs([":material/lyrics: Lyrics", ":material/queue_music: Up next"])
             with t_lyrics:
                 if current.get("lyrics"):
-                    st.markdown(_lyrics_html(current["lyrics"]), unsafe_allow_html=True)
+                    timing = load_timing(current)
+                    st.markdown(_lyrics_html(current["lyrics"], timing, current["id"]), unsafe_allow_html=True)
+                    if current["id"] in LYRICS_STATE:
+                        st.caption("Syncing lyrics…")
+                    elif timing and not timing.get("ok"):
+                        st.caption("Couldn't match these lyrics to the vocals.")
+                    elif not timing and can_sync(current):
+                        if st.button("Sync lyrics", key=f"sync_ly_{current['id']}", icon=":material/lyrics:"):
+                            jobq.enqueue("lyrics", title=current["title"], style=current.get("style", ""), params={},
+                                         song_id=current["id"], estimate_seconds=45.0)
+                            st.rerun()
                 else:
                     _empty("Instrumental", "This track has no lyrics.")
                 if current.get("style"):

@@ -35,6 +35,19 @@ A draft can be upgraded later with **Upgrade to Studio** (song ⋯ menu, Latest 
 - The Create page shows an **In progress** list, and other pages show a live status card in the sidebar. A message pops up when each song is ready.
 - The queue is saved in `library/jobs.json`, so it survives page reloads. The worker keeps going if you close the browser or stop Streamlit, and exits on its own when the queue is empty (freeing all model memory). If the worker crashes, the song is marked failed and can be retried.
 
+## Lyrics sync
+
+After a song is created, the queue times its lyrics so Now Playing lights up the
+line being sung and scrolls along. Songs made before this get a **Sync lyrics**
+button on Now Playing.
+
+- A small Whisper model (`mlx-community/whisper-large-v3-turbo-q4`, ~460 MB,
+  downloaded on first use) listens for rough word timestamps; those words are
+  matched in order against your written lyrics, so a perfect transcript isn't needed.
+- Section tags (`[Chorus]`) and lines in parentheses aren't timed.
+- If too few words match, the lyrics stay plain.
+- Runs as a short task in the queue. Apple Silicon only (`mlx-whisper`, installed without PyTorch).
+
 ## Apple Silicon optimizations (`studio/mlx_fast.py`)
 
 Measured by replaying a saved 3:48 song (same seed) on an M4 MacBook Air, 16 GB. Tokens and latents are bit-identical to the original run.

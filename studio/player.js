@@ -361,6 +361,46 @@
     $('vm-bar-sub').textContent = 'Could not load audio (error ' + code + ')';
   };
 
+  // ── Lyrics follow the song on Now Playing ────────────────────────────────
+  // Lines rendered with data-s / data-e (seconds) light up while sung; the box
+  // scrolls along unless the user scrolled it in the last few seconds.
+  if (win.__vmLyricsTimer) clearInterval(win.__vmLyricsTimer);
+  const lyr = { box: null, lines: [], on: null, userAt: 0 };
+  const noteUserScroll = () => { lyr.userAt = Date.now(); };
+  const syncLyrics = () => {
+    let box = doc.querySelector('.vm-lyrics.vm-timed');
+    if (box && !box.isConnected) box = null;
+    if (box !== lyr.box) {
+      lyr.box = box;
+      lyr.on = null;
+      lyr.lines = box ? Array.from(box.querySelectorAll('.vm-ly')).map((el) => (
+        { el, s: parseFloat(el.dataset.s), e: parseFloat(el.dataset.e) })) : [];
+      if (box) ['wheel', 'touchmove', 'pointerdown', 'keydown'].forEach(
+        (ev) => box.addEventListener(ev, noteUserScroll, { passive: true }));
+    }
+    if (!box) return;
+    const live = box.dataset.song === state.currentId && (!audio.paused || audio.currentTime > 0);
+    box.classList.toggle('vm-live', live);
+    const t = audio.currentTime;
+    let on = null;
+    if (live) {
+      for (const line of lyr.lines) {
+        if (line.s > t) break;
+        if (t < line.e) on = line;
+      }
+    }
+    if (on === lyr.on) return;
+    if (lyr.on) lyr.on.el.classList.remove('vm-on');
+    lyr.on = on;
+    if (!on) return;
+    on.el.classList.add('vm-on');
+    if (Date.now() - lyr.userAt > 4000) {
+      const top = on.el.offsetTop - box.clientHeight * 0.35;
+      box.scrollTo({ top: Math.max(top, 0), behavior: 'smooth' });
+    }
+  };
+  win.__vmLyricsTimer = setInterval(syncLyrics, 250);
+
   // ── Called by every Streamlit rerun with the latest library state ─────────
   const update = (data) => {
     state.queue = data.queue || [];
