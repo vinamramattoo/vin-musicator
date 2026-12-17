@@ -6,14 +6,18 @@ import gc
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
+import tempfile
 import time
+import zipfile
 from pathlib import Path
 from typing import Any, Callable
 
 from .config import (
     HF_CACHE_DIR,
+    INSTRUMENTAL_LORA_PATH,
     MLX_YUE2_MODEL_DIR,
     OUTPUTS_DIR,
     YUE2_MODEL_DIR,
@@ -183,6 +187,130 @@ def release_memory() -> None:
             torch.cuda.empty_cache()
 
 
+def _mute_abc_line(line: str) -> str:
+    """Replace pitched notes/chords in an ABC voice line with rests of matching duration."""
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == '"':
+            end = line.find('"', i + 1)
+            if end == -1:
+                out.append(line[i:])
+                break
+            out.append(line[i:end + 1])
+            i = end + 1
+            continue
+        if ch == '[':
+            end = line.find(']', i + 1)
+            if end != -1:
+                j = end + 1
+                while j < n and (line[j].isdigit() or line[j] == '/'):
+                    j += 1
+                dur = line[end + 1:j]
+                out.append(f"z{dur}")
+                i = j
+                continue
+        m = re.match(r"[\^_=]*([A-Ga-g])[',]*(\d*(?:/\d*)?)", line[i:])
+        if m:
+            out.append(f"z{m.group(2)}")
+            i += len(m.group(0))
+            continue
+        if ch in "-()":
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _strip_abc_chords(line: str) -> str:
+    """Remove quoted chord symbols from an ABC line before copying to V: Ins."""
+    return re.sub(r'"[^"]*"', "", line)
+
+
+def _is_rest_only_abc(lines: list[str]) -> bool:
+    joined = "".join(lines).strip()
+    if not joined:
+        return True
+    cleaned = re.sub(r'"[^"]*"', "", joined)
+    return not re.search(r"[A-Ga-g]", cleaned)
+
+
+def _instrumentalize_abc(abc: str) -> str:
+    """Move V: Vocal melodies into silent V: Ins slots and mute V: Vocal to rests."""
+    lines = abc.splitlines()
+    header_end = 0
+    for idx, line in enumerate(lines):
+        header_end = idx + 1
+        if line.strip().startswith("K:"):
+            break
+
+    header = lines[:header_end]
+    body = lines[header_end:]
+
+    # Group body into (kind, lines) blocks: 'other', 'vocal', 'ins'
+    blocks: list[tuple[str, list[str]]] = []
+    cur_kind = "other"
+    cur_lines: list[str] = []
+    for line in body:
+        s = line.strip()
+        if s.startswith("V:"):
+            if cur_lines:
+                blocks.append((cur_kind, cur_lines))
+            cur_kind = "vocal" if "Vocal" in s else ("ins" if "Ins" in s else "other")
+            cur_lines = [line]
+        elif s.startswith("%"):
+            if cur_lines:
+                blocks.append((cur_kind, cur_lines))
+            cur_kind = "other"
+            cur_lines = [line]
+        else:
+            cur_lines.append(line)
+    if cur_lines:
+        blocks.append((cur_kind, cur_lines))
+
+    # Pair adjacent vocal -> ins blocks: copy melody if ins is rest-only, then mute vocal
+    for idx, (kind, blines) in enumerate(blocks):
+        if kind != "vocal":
+            continue
+        v_head, v_content = blines[0], blines[1:]
+        has_melody = not _is_rest_only_abc(v_content)
+        if has_melody and idx + 1 < len(blocks) and blocks[idx + 1][0] == "ins":
+            i_head, i_content = blocks[idx + 1][1][0], blocks[idx + 1][1][1:]
+            if _is_rest_only_abc(i_content):
+                blocks[idx + 1] = ("ins", [i_head] + [_strip_abc_chords(l) for l in v_content])
+        blocks[idx] = ("vocal", [v_head] + [_mute_abc_line(l) for l in v_content])
+
+    out_lines = header + [l for _, bl in blocks for l in bl]
+    return "\n".join(out_lines) + ("\n" if abc.endswith("\n") else "")
+
+
+def _load_ar_lora(pipe, lora_path: Path, scale: float = 1.0) -> None:
+    """Load an MLX-formatted AR LoRA (.lora_A/.lora_B) onto a YuE2Pipeline."""
+    import mlx.core as mx
+    from lyra.realaudio.adapter import ARLoRAAdapter
+
+    raw = mx.load(str(lora_path))
+    weights: dict[str, mx.array] = {}
+    for k, v in raw.items():
+        if k.endswith(".lora_A"):
+            weights[k[:-7] + ".lora_a"] = v
+        elif k.endswith(".lora_B"):
+            weights[k[:-7] + ".lora_b"] = v
+    if not weights:
+        return
+    ad = ARLoRAAdapter(weights)
+    pipe._ar_lora_adapter = ad
+    pipe.lora_path = lora_path
+    pipe.lora_scale = float(scale)
+    if pipe._ar is not None and pipe.precision == "bf16":
+        ad.apply(pipe._ar, scale=pipe.lora_scale)
+    if pipe._bf16_ar is not None and pipe._bf16_ar is not pipe._ar:
+        ad.apply(pipe._bf16_ar, scale=pipe.lora_scale)
+
+
 class StudioEngine:
     """Manages a single cached YuE2Pipeline (MLX or PyTorch)."""
 
@@ -198,11 +326,12 @@ class StudioEngine:
         memory_budget_gib: float = 12.0,
         precision: str = "8bit",
         ode_steps: int = 32,
+        lora_path: Path | None = None,
     ):
         backend = active_backend()
         if backend == "mlx" and precision not in available_precisions():
             precision = available_precisions()[0]
-        key = (backend, device, low_vram, float(memory_budget_gib), precision)
+        key = (backend, device, low_vram, float(memory_budget_gib), precision, str(lora_path) if lora_path else None)
         if self._pipe is not None and self._pipe_key == key:
             self._set_ode_steps(ode_steps)
             return self._pipe
@@ -245,7 +374,7 @@ class StudioEngine:
                 _lyra_measure.GPUExecution._check_sample = _lenient_check_sample
                 _lyra_measure.GPUExecution._vm_16gb_patched = True
 
-            self._pipe = YuE2Pipeline.from_pretrained(
+            pipe = YuE2Pipeline.from_pretrained(
                 str(MLX_YUE2_MODEL_DIR),
                 vae=str(vae_dir),
                 local_files_only=True,
@@ -254,6 +383,9 @@ class StudioEngine:
                 memory_budget_gib=memory_budget_gib,
                 progress=False,
             )
+            if lora_path and lora_path.is_file():
+                _load_ar_lora(pipe, lora_path, scale=1.0)
+            self._pipe = pipe
             self._pipe_key = key
             return self._pipe
 
@@ -395,6 +527,7 @@ class StudioEngine:
         style: str,
         lyrics: str,
         cot: str = "full",
+        instrumental: bool = False,
         abc: str | None = None,
         seed: int | None = None,
         cfg_scale: float | None = None,
@@ -414,12 +547,17 @@ class StudioEngine:
             msg = "Loading model into memory..." if self._pipe is None else "Preparing pipeline..."
             on_stage(msg, 0.02)
 
+        is_inst = bool(instrumental) or not (lyrics or "").strip() or (lyrics or "").strip().lower() == "[instrumental]"
+        lora_path = INSTRUMENTAL_LORA_PATH if (is_inst and backend == "mlx" and INSTRUMENTAL_LORA_PATH.is_file()) else None
+        effective_precision = "bf16" if lora_path else precision
+
         pipe = self.get_pipeline(
             device=device,
             low_vram=low_vram,
             memory_budget_gib=memory_budget_gib,
-            precision=precision,
+            precision=effective_precision,
             ode_steps=ode_steps,
+            lora_path=lora_path,
         )
 
         kwargs: dict[str, Any] = {"style": style, "lyrics": lyrics, "cot": cot}
@@ -523,6 +661,20 @@ class StudioEngine:
                 t_start = time.perf_counter()
 
                 plan = pipe.plan(request=request, on_token=_on_token)
+                is_inst = bool(instrumental) or not (lyrics or "").strip() or (lyrics or "").strip().lower() == "[instrumental]"
+                if is_inst and getattr(plan, "abc", None):
+                    masked_abc = _instrumentalize_abc(plan.abc)
+                    if masked_abc != plan.abc:
+                        request = pipe._request(
+                            style,
+                            lyrics,
+                            cot=cot,
+                            abc=masked_abc,
+                            **req_kwargs,
+                        )
+                        config = pipe.effective_config(request, None, sem_sampling)
+                        request_id = identity({"request": request.to_dict(), "config": config, "weights": pipe.weights})
+                        plan = pipe.plan(request=request)
                 semantic = pipe.generate_semantic(plan, sampling=sem_sampling, on_token=_on_token)
 
                 # Free AR model before loading BF16 conditioning + NAR (~2.66 GB saved)
@@ -743,3 +895,177 @@ def convert_audio_on_demand(flac_path: str | Path, target_ext: str) -> Path | No
     cmd.append(str(dst))
     proc = subprocess.run(cmd, capture_output=True, text=True)
     return dst if proc.returncode == 0 and dst.is_file() else None
+
+
+def _safe_export_name(name: str, fallback: str = "Untitled") -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "-", (name or "").strip())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    return cleaned[:100] or fallback
+
+
+def _tag_mp3(mp3_path: Path, *, title: str, album: str, track_number: int) -> None:
+    try:
+        from mutagen.id3 import ID3, TALB, TIT2, TPE1, TRCK
+        from mutagen.mp3 import MP3
+
+        audio = MP3(str(mp3_path))
+        if audio.tags is None:
+            audio.add_tags()
+        tags: ID3 = audio.tags  # type: ignore[assignment]
+        tags.add(TIT2(encoding=3, text=title))
+        tags.add(TALB(encoding=3, text=album))
+        tags.add(TPE1(encoding=3, text="Vin-Musicator"))
+        tags.add(TRCK(encoding=3, text=str(track_number)))
+        audio.save()
+    except Exception:
+        pass
+
+
+def export_playlists_mp3(
+    playlist_id: str | None = None,
+    *,
+    clean_stale_cache: bool = True,
+) -> dict[str, Any]:
+    """Export one or all playlists to ``outputs/playlists_mp3/<Playlist>/<NN - Title>.mp3``.
+
+    Also removes stale MP3s for deleted/removed songs (and deleted playlists on full
+    sync) plus any leftover ``.mp3``/``.wav`` caches in deleted song output folders.
+    """
+    from .library import list_playlists, list_songs
+
+    ensure_dirs()
+    export_root = OUTPUTS_DIR / "playlists_mp3"
+    export_root.mkdir(parents=True, exist_ok=True)
+
+    songs = list_songs()
+    song_by_id = {s["id"]: s for s in songs}
+    playlists = list_playlists()
+    if playlist_id is not None:
+        targets = [p for p in playlists if p.get("id") == playlist_id]
+        if not targets:
+            raise ValueError(f"Playlist '{playlist_id}' not found.")
+    else:
+        targets = playlists
+
+    exported_files = 0
+    skipped_missing = 0
+    removed_stale_exports = 0
+    removed_stale_caches = 0
+    playlist_reports: list[dict[str, Any]] = []
+    expected_dirs: set[Path] = set()
+
+    for pl in targets:
+        pl_name = pl.get("name") or "Untitled Playlist"
+        pl_dir = export_root / _safe_export_name(pl_name, f"playlist-{pl.get('id', 'x')}")
+        pl_dir.mkdir(parents=True, exist_ok=True)
+        expected_dirs.add(pl_dir.resolve())
+
+        expected_files: set[Path] = set()
+        used_names: set[str] = set()
+        valid_songs = [song_by_id[sid] for sid in pl.get("song_ids", []) if sid in song_by_id]
+
+        for idx, song in enumerate(valid_songs, start=1):
+            src_audio = Path(song.get("audio_path", ""))
+            mp3_src = convert_audio_on_demand(src_audio, "mp3") if src_audio.is_file() else None
+            if not mp3_src or not mp3_src.is_file():
+                skipped_missing += 1
+                continue
+
+            base = f"{idx:02d} - {_safe_export_name(song.get('title', ''), song['id'])}"
+            candidate = f"{base}.mp3"
+            if candidate.lower() in used_names:
+                candidate = f"{base} ({song['id']}).mp3"
+            used_names.add(candidate.lower())
+
+            dst = pl_dir / candidate
+            expected_files.add(dst.resolve())
+
+            needs_copy = (not dst.is_file()) or (dst.stat().st_mtime < mp3_src.stat().st_mtime)
+            if needs_copy:
+                shutil.copy2(mp3_src, dst)
+                _tag_mp3(dst, title=song.get("title", "Untitled"), album=pl_name, track_number=idx)
+            exported_files += 1
+
+        # Remove stale MP3s in this playlist folder (deleted/removed/renamed/reordered songs)
+        for existing in pl_dir.iterdir():
+            if existing.is_file() and existing.suffix.lower() == ".mp3" and existing.resolve() not in expected_files:
+                existing.unlink(missing_ok=True)
+                removed_stale_exports += 1
+
+        playlist_reports.append({
+            "id": pl.get("id"),
+            "name": pl_name,
+            "folder": str(pl_dir),
+            "tracks": len(expected_files),
+        })
+
+    # On full sync, remove folders for playlists that no longer exist
+    if playlist_id is None:
+        all_expected = {
+            (export_root / _safe_export_name(p.get("name") or "Untitled Playlist", f"playlist-{p.get('id', 'x')}")).resolve()
+            for p in playlists
+        }
+        for child in export_root.iterdir():
+            if child.is_dir() and child.resolve() not in all_expected:
+                shutil.rmtree(child, ignore_errors=True)
+                removed_stale_exports += 1
+
+    # Clear cached .mp3 / .wav files in output folders of deleted songs
+    if clean_stale_cache:
+        active_dirs = {Path(s["output_dir"]).resolve() for s in songs if s.get("output_dir")}
+        for child in OUTPUTS_DIR.iterdir():
+            if not child.is_dir() or child.resolve() == export_root.resolve():
+                continue
+            if child.resolve() not in active_dirs:
+                for cached in child.iterdir():
+                    if cached.is_file() and cached.suffix.lower() in (".mp3", ".wav"):
+                        cached.unlink(missing_ok=True)
+                        removed_stale_caches += 1
+
+    return {
+        "export_root": str(export_root),
+        "playlists": playlist_reports,
+        "exported_tracks": exported_files,
+        "skipped_missing": skipped_missing,
+        "removed_stale_exports": removed_stale_exports,
+        "removed_stale_caches": removed_stale_caches,
+    }
+
+
+def build_collection_zip(
+    collection_name: str,
+    songs: list[dict[str, Any]],
+    fmt: str = "mp3",
+) -> Path | None:
+    """Bundle a list of songs into a ZIP archive in ``fmt`` ('mp3', 'flac', or 'wav')."""
+    ext = fmt.lower().lstrip(".")
+    if ext not in ("mp3", "flac", "wav"):
+        raise ValueError(f"Unsupported format: {fmt}")
+
+    safe_coll = _safe_export_name(collection_name, "collection")
+    zip_dir = Path(tempfile.gettempdir()) / "vin_musicator_zips"
+    zip_dir.mkdir(parents=True, exist_ok=True)
+    zip_path = zip_dir / f"{safe_coll}-{ext}.zip"
+
+    used_names: set[str] = set()
+    added = 0
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_STORED) as zf:
+        for idx, song in enumerate(songs, start=1):
+            src = Path(song.get("audio_path", ""))
+            if not src.is_file():
+                continue
+            target = convert_audio_on_demand(src, ext)
+            if not target or not target.is_file():
+                continue
+            base = f"{idx:02d} - {_safe_export_name(song.get('title', ''), song['id'])}"
+            arcname = f"{base}.{ext}"
+            if arcname.lower() in used_names:
+                arcname = f"{base} ({song['id']}).{ext}"
+            used_names.add(arcname.lower())
+            zf.write(target, arcname=f"{safe_coll}/{arcname}")
+            added += 1
+
+    if added == 0:
+        zip_path.unlink(missing_ok=True)
+        return None
+    return zip_path

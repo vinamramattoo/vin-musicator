@@ -1,0 +1,10 @@
+# Base dependencies to launch the UI, API, and Setup manager.
+# Hardware-specific runtimes (MLX, PyTorch CUDA/XPU/CPU) and model weights
+# are installed from the Setup & System page in the UI.
+streamlit
+huggingface-hub
+numpy==2.2.6
+soundfile==0.13.1
+safetensors==0.7.0
+tiktoken==0.12.0
+psutil==7.2.2

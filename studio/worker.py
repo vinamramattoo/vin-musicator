@@ -11,7 +11,7 @@ import traceback
 
 from . import config  # noqa: F401  (sets cache/env paths before model imports)
 from . import jobs
-from .library import add_song, get_song, update_song
+from .library import add_song, add_song_to_playlist, get_song, update_song
 
 IDLE_EXIT_SECONDS = 20
 LYRICS_SYNC_SECONDS = 45.0
@@ -66,6 +66,8 @@ def run_job(engine, job: dict) -> None:
                 duration_seconds=res["duration_seconds"],
                 ode_steps=int(params.get("ode_steps", 32)),
             )
+            if job.get("playlist_id"):
+                add_song_to_playlist(job["playlist_id"], song["id"])
             jobs.finish(job["id"], "done", song_id=song["id"])
             _queue_lyrics_sync(song)
         elif job["kind"] == "upgrade":
@@ -75,6 +77,8 @@ def run_job(engine, job: dict) -> None:
                 return
             res = engine.render_song(song["output_dir"], on_stage=on_stage, **params)
             update_song(song["id"], ode_steps=res["ode_steps"])
+            if job.get("playlist_id"):
+                add_song_to_playlist(job["playlist_id"], song["id"])
             jobs.finish(job["id"], "done", song_id=song["id"])
         elif job["kind"] == "lyrics":
             song = get_song(job.get("song_id") or "")
@@ -87,6 +91,8 @@ def run_job(engine, job: dict) -> None:
                 sync_song(song, on_stage=on_stage)
             finally:
                 unload_model()
+            if job.get("playlist_id"):
+                add_song_to_playlist(job["playlist_id"], song["id"])
             jobs.finish(job["id"], "done", song_id=song["id"])
         else:
             jobs.finish(job["id"], "failed", error=f"Unknown task type: {job['kind']}")

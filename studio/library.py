@@ -124,6 +124,13 @@ def update_song(song_id: str, **fields: Any) -> dict[str, Any] | None:
     return updated
 
 
+def rename_song(song_id: str, title: str) -> dict[str, Any] | None:
+    cleaned = title.strip()
+    if not cleaned:
+        return None
+    return update_song(song_id, title=cleaned)
+
+
 def toggle_favorite(song_id: str) -> bool:
     songs = _load_json(SONGS_FILE, [])
     new_state = False
@@ -137,8 +144,17 @@ def toggle_favorite(song_id: str) -> bool:
 
 
 def delete_song(song_id: str) -> None:
-    songs = [s for s in _load_json(SONGS_FILE, []) if s.get("id") != song_id]
+    all_songs = _load_json(SONGS_FILE, [])
+    target = next((s for s in all_songs if s.get("id") == song_id), None)
+    songs = [s for s in all_songs if s.get("id") != song_id]
     _save_json(SONGS_FILE, songs)
+    # Remove any cached converted audio files (.mp3/.wav) for the deleted song
+    if target and target.get("output_dir"):
+        out_dir = Path(target["output_dir"])
+        if out_dir.is_dir():
+            for ext in ("*.mp3", "*.wav"):
+                for cached in out_dir.glob(ext):
+                    cached.unlink(missing_ok=True)
     # Remove from playlists and albums
     playlists = _load_json(PLAYLISTS_FILE, [])
     for pl in playlists:

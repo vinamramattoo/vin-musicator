@@ -14,6 +14,7 @@ HF_CACHE_DIR = MODELS_DIR / "hf_cache"
 YUE2_MODEL_DIR = MODELS_DIR / "YuE2-3B"
 YUE2_VAE_DIR = MODELS_DIR / "YuE2-Vae"
 MLX_YUE2_MODEL_DIR = MODELS_DIR / "mlx-Yue2-3B"
+INSTRUMENTAL_LORA_PATH = MODELS_DIR / "loras" / "ar_lora_inst_v3abc.bf16.safetensors"
 OUTPUTS_DIR = PROJECT_DIR / "outputs"
 LIBRARY_DIR = PROJECT_DIR / "library"
 

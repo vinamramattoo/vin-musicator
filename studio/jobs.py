@@ -137,7 +137,7 @@ def remaining_seconds(job: dict[str, Any], history: list[dict[str, Any]] | None 
 # ── App side ─────────────────────────────────────────────────────────────────
 
 def enqueue(kind: str, *, title: str, style: str = "", params: dict[str, Any], song_id: str | None = None,
-            estimate_seconds: float = 0.0, front: bool = False) -> tuple[dict[str, Any], int]:
+            playlist_id: str | None = None, estimate_seconds: float = 0.0, front: bool = False) -> tuple[dict[str, Any], int]:
     """Adds a job to the end of the queue (or ahead of every waiting job with
     ``front``); returns it and its 1-based place in line."""
     job = {
@@ -146,6 +146,7 @@ def enqueue(kind: str, *, title: str, style: str = "", params: dict[str, Any], s
         "title": title.strip() or "Untitled Track",
         "style": style,
         "song_id": song_id,
+        "playlist_id": playlist_id,
         "params": params,
         "status": "queued",
         "progress": 0.0,
@@ -212,16 +213,17 @@ def cancel_all_waiting() -> None:
                 job.update(status="cancelled", finished_at=_now(), message="Cancelled")
 
 
-def retry(job_id: str) -> None:
+def retry(job_id: str) -> dict[str, Any] | None:
     with _locked() as jobs:
         old = _find(jobs, job_id)
         if not old:
-            return
+            return None
         jobs.remove(old)
-        new = {k: old[k] for k in ("kind", "title", "style", "song_id", "params", "estimate_seconds") if k in old}
+        new = {k: old[k] for k in ("kind", "title", "style", "song_id", "playlist_id", "params", "estimate_seconds") if k in old}
         new.update(id=uuid.uuid4().hex[:8], status="queued", progress=0.0, message="Waiting", created_at=_now())
         jobs.append(new)
     ensure_worker()
+    return new
 
 
 def clear_finished() -> None:

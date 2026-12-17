@@ -24,12 +24,20 @@ from studio.engine import (
     STUDIO_STEPS,
     StudioEngine,
     available_precisions,
+    build_collection_zip,
     convert_audio_on_demand,
     estimate_render_seconds,
+    export_playlists_mp3,
     get_system_info,
     quality_label,
     song_ode_steps,
 )
+import importlib
+import studio.library as _studio_library
+
+if not hasattr(_studio_library, "rename_song"):
+    importlib.reload(_studio_library)
+
 from studio.library import (
     add_song_to_playlist,
     append_song_to_album,
@@ -45,6 +53,7 @@ from studio.library import (
     load_draft_state,
     remove_song_from_album,
     remove_song_from_playlist,
+    rename_song,
     save_draft_state,
     toggle_favorite,
 )
@@ -204,6 +213,18 @@ STYLE_SUGGESTIONS = [
 @st.cache_resource
 def get_engine() -> StudioEngine:
     return StudioEngine()
+
+
+@st.cache_resource
+def ensure_api_server() -> tuple[str, int] | None:
+    if os.environ.get("VIN_API_DISABLE") == "1":
+        return None
+    from studio.api import start_api_server
+
+    return start_api_server()
+
+
+ensure_api_server()
 
 
 def _media_url(song: dict) -> str:
@@ -525,6 +546,17 @@ def _render_downloads(song: dict, key_prefix: str) -> None:
             st.rerun()
 
 
+def _render_rename_song(song: dict, key_prefix: str) -> None:
+    r1, r2 = st.columns([3, 1.5], vertical_alignment="bottom")
+    new_title = r1.text_input("Song name", value=song.get("title", ""), key=f"{key_prefix}_rename_input")
+    if r2.button("Save", key=f"{key_prefix}_rename_save", icon=":material/edit:", use_container_width=True):
+        cleaned = new_title.strip()
+        if cleaned and cleaned != song.get("title", ""):
+            rename_song(song["id"], cleaned)
+            _flash(f"Renamed to “{cleaned}”", ":material/edit:")
+            st.rerun()
+
+
 def _render_collection_picker(song: dict, key_prefix: str, albums: list[dict], playlists: list[dict]) -> None:
     if albums:
         alb_map = {a["title"]: a["id"] for a in albums}
@@ -578,6 +610,8 @@ def _song_menu(song: dict, ctx: str) -> None:
     )
     if _is_draft(song):
         _upgrade_button(song, f"{ctx}_upg_{sid}")
+    _section("Rename")
+    _render_rename_song(song, f"{ctx}_{sid}")
     _section("Add to")
     _render_collection_picker(song, f"{ctx}_{sid}", albums, playlists)
     _section("Download")
@@ -1037,7 +1071,7 @@ if st.session_state["nav"] == "Create":
             st.pills("Add a style", STYLE_SUGGESTIONS, key="style_pick", on_change=_add_style_tag, label_visibility="collapsed")
             instrumental = st.toggle("Instrumental (no vocals)", key="create_instrumental", on_change=_save_form_now)
             if instrumental:
-                lyrics = ""
+                lyrics = "[Instrumental]"
             else:
                 lyrics = st.text_area(
                     "Lyrics",
@@ -1116,7 +1150,8 @@ if st.session_state["nav"] == "Create":
                 "title": title,
                 "style": style,
                 "lyrics": lyrics,
-                "cot": cot,
+                "cot": "full" if (instrumental and not abc_override) else cot,
+                "instrumental": bool(instrumental),
                 "abc": abc_override or None,
                 "seed": actual_seed,
                 "cfg_scale": float(cfg_scale),
@@ -1242,6 +1277,16 @@ elif st.session_state["nav"] == "Albums & Playlists":
             if not items:
                 st.caption(f"No {kind}s yet.")
                 return
+            if kind == "playlist":
+                if st.button("Sync all MP3s", key="pl_sync_all_mp3", icon=":material/folder_zip:", use_container_width=True, help="Export all playlists to outputs/playlists_mp3/ and remove stale files"):
+                    with st.spinner("Converting & syncing playlists to MP3…"):
+                        rep = export_playlists_mp3(None, clean_stale_cache=True)
+                    _flash(
+                        f"Synced {rep['exported_tracks']} MP3s across {len(rep['playlists'])} playlists"
+                        + (f" · cleaned {rep['removed_stale_exports'] + rep['removed_stale_caches']} stale files" if (rep['removed_stale_exports'] + rep['removed_stale_caches']) else ""),
+                        ":material/check_circle:",
+                    )
+                    st.rerun()
             sel_id = st.session_state.get(sel_key)
             if not any(c["id"] == sel_id for c in items):
                 sel_id = items[0]["id"]
@@ -1288,6 +1333,25 @@ elif st.session_state["nav"] == "Albums & Playlists":
                     if st.button("Shuffle", key=f"shuffle-{kind}-{coll['id']}", icon=":material/shuffle:", disabled=not valid_ids):
                         shuffled = random.sample(valid_ids, len(valid_ids))
                         _trigger_play(shuffled[0], shuffled)
+                    with st.popover("Download ZIP", icon=":material/download:", disabled=not valid_ids):
+                        dl_songs = [song_by_id[sid] for sid in valid_ids]
+                        for fmt, mime in (("mp3", "audio/mpeg"), ("flac", "audio/flac"), ("wav", "audio/wav")):
+                            st.download_button(
+                                f"Download {fmt.upper()} (.zip)",
+                                data=lambda s=dl_songs, n=coll[name_key], f=fmt: (p := build_collection_zip(n, s, f)) and p.read_bytes() or b"",
+                                file_name=f"{coll[name_key]} ({fmt.upper()}).zip",
+                                mime="application/zip",
+                                key=f"zip_dl_{kind}_{coll['id']}_{fmt}",
+                                on_click="ignore",
+                                icon=":material/folder_zip:",
+                                use_container_width=True,
+                            )
+                    if kind == "playlist":
+                        if st.button("Export MP3s", key=f"exp-mp3-{coll['id']}", icon=":material/download:", disabled=not valid_ids, help="Convert playlist to outputs/playlists_mp3/"):
+                            with st.spinner("Converting playlist to MP3…"):
+                                rep = export_playlists_mp3(coll["id"], clean_stale_cache=True)
+                            _flash(f"Exported {rep['exported_tracks']} MP3s to outputs/playlists_mp3/", ":material/check_circle:")
+                            st.rerun()
                     with st.popover("Add songs", icon=":material/add:"):
                         available = [sid for sid in song_labels if sid not in set(valid_ids)]
                         if not available:
@@ -1361,7 +1425,10 @@ elif st.session_state["nav"] == "Now Playing":
                         st.audio(current["audio_path"], format="audio/flac")
                         st.markdown("**Draft**")
                         st.audio(str(draft_file), format="audio/flac")
-            with st.expander("Add to collection & download", icon=":material/library_add:"):
+            with st.expander("Rename, add to collection & download", icon=":material/library_add:"):
+                _section("Rename")
+                _render_rename_song(current, f"np_{current['id']}")
+                _section("Add to")
                 _render_collection_picker(current, f"np_{current['id']}", albums, playlists)
                 _section("Download")
                 _render_downloads(current, f"np_{current['id']}")
